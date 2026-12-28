@@ -1,0 +1,109 @@
+// Local demo uses SQLite. Production: use schema.postgresql.prisma (same models).
+generator client { provider = "prisma-client-js" }
+datasource db { provider = "sqlite"; url = env("DATABASE_URL") }
+
+model Restaurant {
+  id String @id @default(cuid())
+  name String
+  slug String @unique
+  address String @default("")
+  phone String @default("")
+  plan String @default("free") // free | basic | pro
+  subscriptionStatus String @default("active")
+  createdAt DateTime @default(now())
+  users User[]
+  categories Category[]
+  items MenuItem[]
+  orders Order[]
+  tables Table[]
+}
+model User {
+  id String @id @default(cuid())
+  email String @unique
+  passwordHash String
+  name String
+  role String // superadmin | owner | waiter | billing | kitchen
+  restaurantId String?
+  restaurant Restaurant? @relation(fields:[restaurantId], references:[id], onDelete:Cascade)
+  createdAt DateTime @default(now())
+  passwordResets PasswordReset[]
+}
+model PasswordReset {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  otpHash String // HMAC hash only, never the plain OTP
+  expiresAt DateTime
+  attempts Int @default(0)
+  createdAt DateTime @default(now())
+  usedAt DateTime?
+  @@index([userId, createdAt])
+}
+model Category {
+  id String @id @default(cuid())
+  name String
+  restaurantId String
+  restaurant Restaurant @relation(fields:[restaurantId], references:[id], onDelete:Cascade)
+  items MenuItem[]
+}
+model MenuItem {
+  id String @id @default(cuid())
+  name String
+  description String @default("")
+  price Int // paise
+  imageUrl String @default("")
+  veg Boolean @default(true)
+  available Boolean @default(true)
+  categoryId String
+  category Category @relation(fields:[categoryId], references:[id], onDelete:Cascade)
+  restaurantId String
+  restaurant Restaurant @relation(fields:[restaurantId], references:[id], onDelete:Cascade)
+}
+model Order {
+  id String @id @default(cuid())
+  restaurantId String
+  restaurant Restaurant @relation(fields:[restaurantId], references:[id], onDelete:Cascade)
+  tableNo String @default("1")
+  customerName String @default("Guest")
+  customerPhone String @default("")
+  status String @default("Pending") // Pending Accepted Preparing Ready Completed Cancelled
+  subtotal Int @default(0)
+  total Int @default(0)
+  paymentStatus String @default("unpaid") // unpaid paid
+  paymentMethod String @default("cash") // cash online
+  invoiceNo String @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime?
+  items OrderItem[]
+}
+model OrderItem {
+  id String @id @default(cuid())
+  orderId String
+  order Order @relation(fields:[orderId], references:[id], onDelete:Cascade)
+  menuItemId String
+  name String
+  price Int
+  qty Int
+}
+
+model Table {
+  id String @id @default(cuid())
+  restaurantId String
+  restaurant Restaurant @relation(fields:[restaurantId], references:[id], onDelete:Cascade)
+  tableNo String
+  label String @default("")
+  active Boolean @default(true)
+  createdAt DateTime @default(now())
+  @@unique([restaurantId, tableNo])
+}
+
+model EmailOutbox {
+  id String @id @default(cuid())
+  toEmail String
+  subject String
+  body String
+  status String @default("queued") // queued | sent | failed
+  error String @default("")
+  createdAt DateTime @default(now())
+  sentAt DateTime?
+}
