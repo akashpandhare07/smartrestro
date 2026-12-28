@@ -1,0 +1,451 @@
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import http from 'http';
+import { Server } from 'socket.io';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import QRCode from 'qrcode';
+import crypto from 'crypto';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import fs from 'fs';
+import { store, seedSuperAdmin, usingPostgres } from './db.js';
+import compression from 'compression';
+import helmet from 'helmet';
+import nodemailer from 'nodemailer';
+
+const app = express();
+const server = http.createServer(app);
+const SECRET = process.env.JWT_SECRET || (process.env.NODE_ENV === 'production'
+  ? (() => { throw new Error('JWT_SECRET env is required in production'); })()
+  : crypto.randomBytes(32).toString('hex')); // ephemeral dev/test secret, never a known value
+const allowedOrigins = [process.env.CLIENT_URL, 'http://localhost:5173', 'http://127.0.0.1:5173'].filter(Boolean);
+const corsOrigin = (origin, cb) => cb(null, !origin || allowedOrigins.includes(origin));
+const io = new Server(server, { cors: { origin: corsOrigin } });
+app.set('trust proxy',1);
+app.use(helmet({ contentSecurityPolicy: { directives: {
+  defaultSrc: ["'self'"], scriptSrc: ["'self'", 'https://checkout.razorpay.com'],
+  styleSrc: ["'self'", "'unsafe-inline'"], imgSrc: ["'self'", 'data:', 'https:'],
+  connectSrc: ["'self'", 'ws:', 'wss:', 'https://api.razorpay.com', 'https://checkout.razorpay.com'],
+  frameSrc: ['https://api.razorpay.com', 'https://checkout.razorpay.com'],
+  objectSrc: ["'none'"], baseUri: ["'self'"], frameAncestors: ["'none'"] } } }));
+app.use(compression());
+app.use(cors({ origin: corsOrigin }));
+app.use(express.json({ limit: '1mb' }));
+io.on('connection', (s) => {
+  // Staff room: requires a valid login token for that restaurant (or superadmin).
+  // Previously anyone who scanned a QR knew the restaurant id and could join
+  // and receive every order incl. customer phone numbers.
+  s.on('join', async (rid) => {
+    try {
+      const u = jwt.verify(s.handshake.auth?.token || '', SECRET, { algorithms: ['HS256'] });
+      const dbUser = await store.userById(u.id);
+      if (!dbUser || (dbUser.role !== 'superadmin' && dbUser.restaurantId !== rid)) return;
+      s.join(`restaurant:${rid}`);
+    } catch {}
+  });
+  // Customer room: order id is an unguessable 96-bit random value; only a
+  // minimal status payload is ever sent here.
+  s.on('joinOrder', (oid) => { if (typeof oid === 'string' && /^[a-f0-9]{24}$/.test(oid)) s.join(`order:${oid}`); });
+});
+const emit = (rid, event, data) => {
+  io.to(`restaurant:${rid}`).emit(event, data);
+  if (data?.id) io.to(`order:${data.id}`).emit(event,
+    { id: data.id, status: data.status, tableNo: data.tableNo, invoiceNo: data.invoiceNo, total: data.total, deleted: !!data.deleted });
+};
+const slugify = (s) => s.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '-' + crypto.randomBytes(2).toString('hex');
+const publicUser = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, restaurantId: u.restaurantId });
+const token = (u) => jwt.sign(publicUser(u), SECRET, { expiresIn: '7d', algorithm: 'HS256' });
+async function auth(req, res, next) {
+  try {
+    const u = jwt.verify((req.headers.authorization || '').replace('Bearer ', ''), SECRET, { algorithms: ['HS256'] });
+    const dbUser = await store.userById(u.id);
+    if (!dbUser) return res.status(401).json({ error: 'Login required' });
+    req.user = publicUser(dbUser); next();
+  } catch { res.status(401).json({ error: 'Login required' }); }
+}
+const roles = (...r) => (req, res, next) => r.includes(req.user.role) ? next() : res.status(403).json({ error: 'Forbidden' });
+function tenant(req, res, next) {
+  if (req.user.role === 'superadmin') { req.restaurantId = req.params.restaurantId || req.body?.restaurantId || req.query.restaurantId; return next(); }
+  req.restaurantId = req.user.restaurantId;
+  if (!req.restaurantId) return res.status(403).json({ error: 'No restaurant assigned' });
+  next();
+}
+const STAFF_ROLES=['waiter','billing','kitchen'];
+const withQr = async (req,r,t) => { const base=process.env.CLIENT_URL||`${req.protocol}://${req.get('host')}`; const url=`${base}/?menu=${r.slug}&table=${encodeURIComponent(t.tableNo)}`; return {...t,url,qr:await QRCode.toDataURL(url,{width:512,margin:2})}; };
+async function activeRestaurant(req,res,next){ if(req.user.role==='superadmin') return next(); const r=await store.restaurantById(req.restaurantId); if(r && r.subscriptionStatus!=='active') return res.status(403).json({error:'Restaurant account is deactivated. Contact SmartRestro support.'}); next(); }
+const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => { console.error(e); res.status(400).json({ error: e.message || 'Error' }); });
+
+
+const appBase = (req) => process.env.CLIENT_URL || `${req.protocol}://${req.get('host')}`;
+async function sendWelcomeEmail(req, { to, hotelName, ownerName, password }) {
+  const link = appBase(req);
+  const subject = `Welcome to SmartRestro — ${hotelName} is ready`;
+  const body = `Hello ${ownerName},\n\nYour hotel "${hotelName}" has been added to SmartRestro.\n\nOpen SmartRestro: ${link}\nLogin email: ${to}\nPassword: ${password}\n\nPlease change your password after first login.\n— SmartRestro`;
+  const queued = await store.queueEmail(to, subject, body.replace(password, '••••••')); // never persist plain password
+  const host = process.env.SMTP_HOST || process.env.BREVO_SMTP_HOST;
+  const user = process.env.SMTP_USERNAME || process.env.BREVO_SMTP_USERNAME;
+  const pass = process.env.SMTP_PASSWORD || process.env.BREVO_SMTP_PASSWORD;
+  if (!host || !user || !pass) { console.log(`[email queued, SMTP not configured] to=${to} subject="${subject}"`); return { queued: true, sent: false }; }
+  try {
+    const transport = nodemailer.createTransport({ host, port: Number(process.env.SMTP_PORT || 2525), secure: false, auth: { user, pass } });
+    await transport.sendMail({ from: process.env.SMTP_FROM || user, to, subject, text: body });
+    await store.markEmail(queued.id, 'sent');
+    return { queued: true, sent: true };
+  } catch (e) {
+    console.error('welcome email failed', e.message);
+    await store.markEmail(queued.id, 'failed', e.message);
+    return { queued: true, sent: false, error: e.message };
+  }
+}
+
+// ---- Forgot password (OTP by email) for every user: superadmin, owner,
+// waiter, billing, kitchen. OTP is hashed at rest, expires in 10 minutes,
+// max 5 verify attempts, max 3 requests/hour per account + IP rate limit.
+const OTP_TTL_MIN = 10, OTP_MAX_ATTEMPTS = 5, OTP_MAX_PER_HOUR = 3;
+const otpHash = (userId, otp) => crypto.createHmac('sha256', SECRET).update(`${userId}:${otp}`).digest('hex');
+const ipHits = new Map();
+function ipRateLimited(req, key, max, windowMs) {
+  const k = `${key}:${req.ip || req.socket?.remoteAddress || 'unknown'}`;
+  const nowMs = Date.now();
+  const hits = (ipHits.get(k) || []).filter((t) => nowMs - t < windowMs);
+  hits.push(nowMs); ipHits.set(k, hits);
+  return hits.length > max;
+}
+const OTP_TEXT = {
+  en: { subject: 'SmartRestro — your password reset code',
+    body: (name, otp) => `Hello ${name},\n\nYour SmartRestro password reset code is: ${otp}\n\nThis code expires in ${OTP_TTL_MIN} minutes. If you did not request it, ignore this email.\n— SmartRestro` },
+  hi: { subject: 'SmartRestro — आपका पासवर्ड बदलने का कोड',
+    body: (name, otp) => `नमस्ते ${name},\n\nआपका SmartRestro पासवर्ड बदलने का कोड है: ${otp}\n\nयह कोड ${OTP_TTL_MIN} मिनट में समाप्त हो जाएगा। अगर आपने यह नहीं माँगा था, तो इस ईमेल को अनदेखा करें।\n— SmartRestro` },
+  mr: { subject: 'SmartRestro — तुमचा पासवर्ड बदलण्याचा कोड',
+    body: (name, otp) => `नमस्कार ${name},\n\nतुमचा SmartRestro पासवर्ड बदलण्याचा कोड आहे: ${otp}\n\nहा कोड ${OTP_TTL_MIN} मिनिटांत संपेल. तुम्ही हा मागितला नसेल तर या ईमेलकडे दुर्लक्ष करा.\n— SmartRestro` },
+};
+async function sendOtpEmail(user, otp, lang) {
+  const t = OTP_TEXT[lang] || OTP_TEXT.en;
+  const subject = t.subject, body = t.body(user.name || '', otp);
+  // Never persist the plain OTP in the outbox (except test env, so tests can
+  // read the delivered code the way a user reads their inbox).
+  const queued = await store.queueEmail(user.email, subject,
+    process.env.NODE_ENV === 'test' ? body : body.replace(otp, '••••••'));
+  const host = process.env.SMTP_HOST || process.env.BREVO_SMTP_HOST || 'smtp-relay.brevo.com';
+  const smtpUser = process.env.SMTP_USERNAME || process.env.BREVO_SMTP_USERNAME;
+  const pass = process.env.SMTP_PASSWORD || process.env.BREVO_SMTP_PASSWORD;
+  if (!smtpUser || !pass) { console.log(`[otp email queued, SMTP not configured] to=${user.email}`); return { queued: true, sent: false }; }
+  try {
+    const transport = nodemailer.createTransport({ host, port: Number(process.env.SMTP_PORT || process.env.BREVO_SMTP_PORT || 2525), secure: false, auth: { user: smtpUser, pass } });
+    await transport.sendMail({ from: process.env.SMTP_FROM || process.env.BREVO_SMTP_FROM || smtpUser, to: user.email, subject, text: body });
+    await store.markEmail(queued.id, 'sent');
+    return { queued: true, sent: true };
+  } catch (e) {
+    console.error('otp email failed', e.message);
+    await store.markEmail(queued.id, 'failed', e.message);
+    return { queued: true, sent: false, error: e.message };
+  }
+}
+async function checkOtp(email, otp) {
+  const user = await store.userByEmail(email || '');
+  if (!user) return { error: 'Invalid or expired code', status: 400 };
+  const reset = await store.latestPasswordReset(user.id);
+  if (!reset || new Date(reset.expiresAt).getTime() < Date.now()) return { error: 'Invalid or expired code', status: 400 };
+  if (Number(reset.attempts) >= OTP_MAX_ATTEMPTS) return { error: 'Too many wrong attempts. Request a new code.', status: 429 };
+  const expected = Buffer.from(reset.otpHash), given = Buffer.from(otpHash(user.id, String(otp || '').trim()));
+  if (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) {
+    await store.bumpPasswordResetAttempts(reset.id);
+    return { error: 'Invalid or expired code', status: 400 };
+  }
+  return { user, reset };
+}
+
+async function createHotel(req, { restaurantName, name, email, password, phone = '', address = '', plan = 'free' }) {
+  if (!restaurantName || !name || !email) throw new Error('Hotel name, owner name and email required');
+  const ownerPassword = password || ('Smart@' + crypto.randomBytes(4).toString('hex'));
+  if (ownerPassword.length < 6) throw new Error('Password (6+) required');
+  if (await store.userByEmail(email)) throw new Error('Email already registered');
+  const restaurant = await store.createRestaurant({ name: restaurantName, slug: slugify(restaurantName), phone, address, plan });
+  const user = await store.createUser({ name, email: email.toLowerCase(), passwordHash: await bcrypt.hash(ownerPassword, 10), role: 'owner', restaurantId: restaurant.id });
+  await store.ensureBasicCategories(restaurant.id);
+  for (let i = 1; i <= 5; i++) await store.createTable(restaurant.id, i);
+  const emailResult = await sendWelcomeEmail(req, { to: email.toLowerCase(), hotelName: restaurantName, ownerName: name, password: ownerPassword });
+  return { restaurant, user, ownerPassword: password ? undefined : ownerPassword, email: emailResult };
+}
+
+app.get('/api/health', (_, res) => res.json({ ok: true, app: 'SmartRestro', database: usingPostgres ? 'postgresql' : 'sqlite', time: new Date().toISOString() }));
+
+app.post('/api/auth/register', auth, roles('superadmin'), wrap(async (req, res) => {
+  const out = await createHotel(req, req.body);
+  res.status(201).json({ user: publicUser(out.user), restaurant: out.restaurant, ownerPassword: out.ownerPassword, email: out.email });
+}));
+app.post('/api/auth/login', wrap(async (req, res) => {
+  const failKey = `login:${String(req.body.email || '').toLowerCase()}`;
+  const recentFails = (ipHits.get(`${failKey}:${req.ip || 'unknown'}`) || []).filter((t) => Date.now() - t < 15 * 60 * 1000);
+  if (recentFails.length >= 10) return res.status(429).json({ error: 'Too many failed logins. Try again after 15 minutes.' });
+  const user = await store.userByEmail(req.body.email || '');
+  if (!user || !(await bcrypt.compare(req.body.password || '', user.passwordHash))) {
+    ipRateLimited(req, failKey, 10, 15 * 60 * 1000);
+    return res.status(401).json({ error: 'Wrong email or password' });
+  }
+  const rest=user.restaurantId?await store.restaurantById(user.restaurantId):null;
+  if(user.role!=='superadmin' && rest && rest.subscriptionStatus!=='active') return res.status(403).json({error:'Restaurant account is deactivated. Contact SmartRestro support.'});
+  res.json({ token: token(user), user: publicUser(user), restaurant: rest });
+}));
+
+app.post('/api/auth/forgot-password', wrap(async (req, res) => {
+  // Generic response always: never reveal whether an email is registered.
+  const generic = { ok: true, message: 'If this email is registered, a reset code has been sent.' };
+  if (ipRateLimited(req, 'forgot', 10, 60 * 60 * 1000)) return res.status(429).json({ error: 'Too many requests. Try again later.' });
+  const user = await store.userByEmail(req.body.email || '');
+  if (!user) return res.json(generic);
+  const since = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  if (await store.passwordResetCountSince(user.id, since) >= OTP_MAX_PER_HOUR)
+    return res.status(429).json({ error: 'Too many reset codes requested. Try again after an hour.' });
+  const otp = String(crypto.randomInt(100000, 1000000));
+  await store.createPasswordReset(user.id, otpHash(user.id, otp),
+    new Date(Date.now() + OTP_TTL_MIN * 60 * 1000).toISOString());
+  const email = await sendOtpEmail(user, otp, ['en','hi','mr'].includes(req.body.lang) ? req.body.lang : 'en');
+  res.json({ ...generic, emailSent: email.sent });
+}));
+app.post('/api/auth/verify-otp', wrap(async (req, res) => {
+  if (ipRateLimited(req, 'verify-otp', 20, 15 * 60 * 1000)) return res.status(429).json({ error: 'Too many attempts. Try again later.' });
+  const out = await checkOtp(req.body.email, req.body.otp);
+  if (out.error) return res.status(out.status).json({ error: out.error });
+  res.json({ ok: true });
+}));
+app.post('/api/auth/reset-password', wrap(async (req, res) => {
+  if (ipRateLimited(req, 'reset-password', 20, 15 * 60 * 1000)) return res.status(429).json({ error: 'Too many attempts. Try again later.' });
+  const { email, otp, newPassword } = req.body;
+  if (!newPassword || newPassword.length < 6) return res.status(400).json({ error: 'New password (6+) required' });
+  const out = await checkOtp(email, otp);
+  if (out.error) return res.status(out.status).json({ error: out.error });
+  await store.consumePasswordReset(out.reset.id, out.user.id, await bcrypt.hash(newPassword, 10));
+  res.json({ ok: true });
+}));
+app.get('/api/auth/me', auth, wrap(async (req, res) => {
+  const user = await store.userById(req.user.id);
+  res.json({ user: publicUser(user), restaurant: user.restaurantId ? await store.restaurantById(user.restaurantId) : null });
+}));
+
+app.get('/api/public/menu/:slug', wrap(async (req, res) => {
+  const r = await store.restaurantBySlug(req.params.slug);
+  if (!r) return res.status(404).json({ error: 'Restaurant not found' });
+  if (r.subscriptionStatus!=='active') return res.status(403).json({ error: 'Restaurant is currently unavailable' });
+  res.json({ restaurant: { id: r.id, name: r.name, slug: r.slug, address: r.address, phone: r.phone }, categories: await store.categories(r.id), tables: (await store.tables(r.id)).filter(t=>t.active) });
+}));
+app.post('/api/public/orders', wrap(async (req, res) => {
+  if (ipRateLimited(req, 'public-order', 60, 60 * 60 * 1000)) return res.status(429).json({ error: 'Too many orders. Please ask the staff.' });
+  const { slug, tableNo = '1', customerName = 'Guest', customerPhone = '', items = [] } = req.body;
+  const r = await store.restaurantBySlug(slug || '');
+  if (!r) return res.status(404).json({ error: 'Restaurant not found' });
+  if (r.subscriptionStatus!=='active') return res.status(403).json({ error: 'Restaurant is currently unavailable' });
+  const tbl=await store.tableByNo(r.id,tableNo); if((await store.tables(r.id)).length && (!tbl||!tbl.active)) return res.status(400).json({error:`Table ${tableNo} QR is not active`});
+  if (!Array.isArray(items) || !items.length || items.length > 50) throw new Error('Cart is empty or too large');
+  const order = await store.createOrder({ restaurantId: r.id, tableNo: String(tableNo).slice(0, 20),
+    customerName: String(customerName).slice(0, 80), customerPhone: String(customerPhone).slice(0, 20),
+    invoiceNo: 'SR' + Date.now().toString(36).toUpperCase() }, items);
+  emit(r.id, 'order:new', order);
+  res.status(201).json({ ...order, customerPhone: undefined });
+}));
+app.get('/api/public/orders/:id', wrap(async (req, res) => {
+  const o = await store.orderById(req.params.id);
+  if (!o) return res.status(404).json({ error: 'Order not found' });
+  res.json({ id: o.id, status: o.status, tableNo: o.tableNo, invoiceNo: o.invoiceNo, total: o.total, items: o.items, paymentStatus: o.paymentStatus });
+}));
+
+app.get('/api/restaurant', auth, tenant, activeRestaurant, wrap(async (req, res) => res.json(await store.restaurantById(req.restaurantId))));
+app.put('/api/restaurant', auth, roles('owner', 'superadmin'), tenant, activeRestaurant, wrap(async (req, res) =>
+  res.json(await store.updateRestaurant(req.restaurantId, { name: req.body.name, address: req.body.address, phone: req.body.phone }))));
+app.get('/api/restaurant/qr', auth, roles('owner','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const r = await store.restaurantById(req.restaurantId);
+  const t = await store.tableByNo(r.id, req.query.table || '1') || { tableNo: String(req.query.table || '1') };
+  res.json(await withQr(req, r, t));
+}));
+// Table QR management (owner)
+app.get('/api/tables', auth, roles('owner','waiter','billing','kitchen','superadmin'), tenant, activeRestaurant, wrap(async (req,res)=>{
+  const r=await store.restaurantById(req.restaurantId); res.json(await Promise.all((await store.tables(r.id)).map(t=>withQr(req,r,t))));
+}));
+app.post('/api/tables', auth, roles('owner','superadmin'), tenant, activeRestaurant, wrap(async (req,res)=>{
+  const tableNo=String(req.body.tableNo||'').trim(); if(!tableNo) throw new Error('Table number required');
+  if(await store.tableByNo(req.restaurantId,tableNo)) return res.status(409).json({error:`Table ${tableNo} already exists`});
+  const t=await store.createTable(req.restaurantId,tableNo,req.body.label||'');
+  res.status(201).json(await withQr(req,await store.restaurantById(req.restaurantId),t));
+}));
+app.put('/api/tables/:id', auth, roles('owner','superadmin'), tenant, activeRestaurant, wrap(async (req,res)=>{
+  const tableNo=req.body.tableNo!=null?String(req.body.tableNo).trim():undefined;
+  if(tableNo!==undefined && !tableNo) throw new Error('Table number required');
+  const clash=tableNo&&await store.tableByNo(req.restaurantId,tableNo); if(clash&&clash.id!==req.params.id) return res.status(409).json({error:`Table ${tableNo} already exists`});
+  const t=await store.updateTable(req.params.id,req.restaurantId,{tableNo,label:req.body.label,active:req.body.active});
+  if(!t) return res.status(404).json({error:'Table not found'});
+  res.json(await withQr(req,await store.restaurantById(req.restaurantId),t));
+}));
+app.delete('/api/tables/:id', auth, roles('owner','superadmin'), tenant, activeRestaurant, wrap(async (req,res)=>{ await store.deleteTable(req.params.id,req.restaurantId); res.json({ok:true}); }));
+app.get('/api/categories', auth, roles('owner','waiter','kitchen','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => res.json(await store.categories(req.restaurantId))));
+app.post('/api/categories', auth, roles('owner', 'superadmin'), tenant, activeRestaurant, wrap(async (req, res) => res.status(201).json(await store.createCategory(req.body.name, req.restaurantId))));
+app.delete('/api/categories/:id', auth, roles('owner', 'superadmin'), tenant, activeRestaurant, wrap(async (req, res) => { await store.deleteCategory(req.params.id, req.restaurantId); res.json({ ok: true }); }));
+app.get('/api/items', auth, roles('owner','waiter','kitchen','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => res.json(await store.items(req.restaurantId))));
+app.post('/api/items', auth, roles('owner', 'superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const { name, description = '', price, categoryId, imageUrl = '', veg = true } = req.body;
+  if (!await store.categoryById(categoryId, req.restaurantId) || !name || !(price >= 0) || price > 10000000) throw new Error('Name, price and valid category required');
+  if (imageUrl && !/^https?:\/\//i.test(imageUrl)) throw new Error('Image URL must start with http:// or https://');
+  res.status(201).json(await store.createItem({ name, description, price: Math.round(price), categoryId, imageUrl, veg: !!veg, restaurantId: req.restaurantId }));
+}));
+app.put('/api/items/:id', auth, roles('owner', 'superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const { name, description, price, categoryId, imageUrl, veg, available } = req.body;
+  if (categoryId && !await store.categoryById(categoryId, req.restaurantId)) throw new Error('Valid category required');
+  if (price != null && (!(price >= 0) || price > 10000000)) throw new Error('Valid price required');
+  if (imageUrl && !/^https?:\/\//i.test(imageUrl)) throw new Error('Image URL must start with http:// or https://');
+  const it = await store.updateItem(req.params.id, req.restaurantId, { name, description, price: price != null ? Math.round(price) : undefined, categoryId, imageUrl, veg, available });
+  if (!it) return res.status(404).json({ error: 'Item not found' });
+  res.json(it);
+}));
+app.delete('/api/items/:id', auth, roles('owner', 'superadmin'), tenant, activeRestaurant, wrap(async (req, res) => { await store.deleteItem(req.params.id, req.restaurantId); res.json({ ok: true }); }));
+
+app.get('/api/staff', auth, roles('owner', 'superadmin'), tenant, activeRestaurant, wrap(async (req, res) => res.json((await store.usersByRestaurant(req.restaurantId)).map(publicUser))));
+app.post('/api/staff', auth, roles('owner', 'superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const { name, email, password, role='waiter' } = req.body;
+  if (!name || !email || !password || password.length < 6) throw new Error('Name, email, password (6+) required');
+  if (!STAFF_ROLES.includes(role)) throw new Error('Role must be waiter, billing or kitchen');
+  if (await store.userByEmail(email)) throw new Error('Email already registered');
+  res.status(201).json(publicUser(await store.createUser({ name, email, passwordHash: await bcrypt.hash(password, 10), role, restaurantId: req.restaurantId })));
+}));
+app.delete('/api/staff/:id', auth, roles('owner', 'superadmin'), tenant, activeRestaurant, wrap(async (req, res) => { await store.deleteStaff(req.params.id, req.restaurantId); res.json({ ok: true }); }));
+
+app.get('/api/orders', auth, roles('owner','waiter','billing','kitchen','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => res.json(await store.orders(req.restaurantId))));
+app.post('/api/orders', auth, roles('owner','waiter','superadmin'), tenant, activeRestaurant, wrap(async (req,res)=>{
+  const { tableNo='1', customerName='Guest', customerPhone='', items=[] } = req.body;
+  const tbl=await store.tableByNo(req.restaurantId,tableNo); if((await store.tables(req.restaurantId)).length && (!tbl||!tbl.active)) return res.status(400).json({error:`Table ${tableNo} is not active`});
+  if(!Array.isArray(items)||!items.length||items.length>50) throw new Error('Cart is empty or too large');
+  const order=await store.createOrder({restaurantId:req.restaurantId,tableNo:String(tableNo),customerName,customerPhone,invoiceNo:'SR'+Date.now().toString(36).toUpperCase()},items);
+  emit(req.restaurantId,'order:new',order); res.status(201).json(order);
+}));
+const STATUSES = ['Pending', 'Accepted', 'Preparing', 'Ready', 'Completed', 'Cancelled'];
+app.patch('/api/orders/:id/status', auth, roles('owner','kitchen','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  if (!STATUSES.includes(req.body.status)) throw new Error('Invalid status');
+  if (!await store.orderForRestaurant(req.params.id, req.restaurantId)) return res.status(404).json({ error: 'Order not found' });
+  const order = await store.updateOrder(req.params.id, { status: req.body.status });
+  emit(req.restaurantId, 'order:status', order);
+  res.json(order);
+}));
+app.get('/api/orders/:id/bill', auth, roles('owner','billing','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const o = await store.orderForRestaurant(req.params.id, req.restaurantId);
+  if (!o) return res.status(404).json({ error: 'Order not found' });
+  const r = await store.restaurantById(req.restaurantId);
+  res.json({ invoiceNo: o.invoiceNo, restaurant: r.name, tableNo: o.tableNo, customerName: o.customerName, items: o.items, subtotal: o.subtotal, total: o.total, paymentStatus: o.paymentStatus, paymentMethod: o.paymentMethod, createdAt: o.createdAt });
+}));
+app.post('/api/orders/:id/pay', auth, roles('owner','billing','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const method = req.body.method === 'online' ? 'online' : 'cash';
+  const order = await store.orderForRestaurant(req.params.id, req.restaurantId);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  if (method === 'online' && process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET) {
+    const auth64 = Buffer.from(`${process.env.RAZORPAY_KEY_ID}:${process.env.RAZORPAY_KEY_SECRET}`).toString('base64');
+    const rp = await fetch('https://api.razorpay.com/v1/orders', { method: 'POST', headers: { Authorization: `Basic ${auth64}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ amount: order.total, currency: 'INR', receipt: order.invoiceNo }) });
+    const data = await rp.json();
+    if (!rp.ok) throw new Error(data.error?.description || 'Razorpay error');
+    await store.setRazorpayOrderId(order.id, req.restaurantId, data.id);
+    return res.json({ razorpay: { keyId: process.env.RAZORPAY_KEY_ID, orderId: data.id, amount: order.total, currency: 'INR' }, order });
+  }
+  if (method === 'online' && process.env.NODE_ENV === 'production')
+    return res.status(503).json({ error: 'Online payment is not configured for this restaurant. Please pay by cash.' });
+  const updated = await store.updateOrder(order.id, { paymentStatus: 'paid', paymentMethod: method });
+  emit(req.restaurantId, 'order:status', updated);
+  res.json({ paid: true, demo: method === 'online', order: updated });
+}));
+app.post('/api/orders/:id/razorpay-verify', auth, roles('owner','billing','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+  if (!process.env.RAZORPAY_KEY_SECRET) throw new Error('Razorpay not configured');
+  // Tenant + binding check: a valid signature for one order must never mark
+  // another hotel's (or another) order paid.
+  const order = await store.orderForRestaurant(req.params.id, req.restaurantId);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  if (order.paymentStatus === 'paid') return res.json({ paid: true, order });
+  if (!order.razorpayOrderId || order.razorpayOrderId !== razorpay_order_id)
+    return res.status(400).json({ error: 'Payment does not match this order' });
+  const expected = crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET).update(`${razorpay_order_id}|${razorpay_payment_id}`).digest('hex');
+  const a = Buffer.from(expected), b = Buffer.from(String(razorpay_signature || ''));
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.status(400).json({ error: 'Invalid signature' });
+  const updated = await store.updateOrder(order.id, { paymentStatus: 'paid', paymentMethod: 'online' });
+  emit(req.restaurantId, 'order:status', updated);
+  res.json({ paid: true, order: updated });
+}));
+
+
+// Extra items later + delete order/item (owner/waiter add; owner/billing delete)
+app.post('/api/orders/:id/items', auth, roles('owner','waiter','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const items = req.body.items || [];
+  if (!Array.isArray(items) || !items.length || items.length > 50) throw new Error('No items to add');
+  const order = await store.addOrderItems(req.params.id, req.restaurantId, items);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  emit(req.restaurantId, 'order:status', order);
+  res.json(order);
+}));
+app.delete('/api/orders/:id/items/:itemId', auth, roles('owner','waiter','billing','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const order = await store.deleteOrderItem(req.params.id, req.restaurantId, req.params.itemId);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  emit(req.restaurantId, 'order:status', order.deleted ? { id: order.id, deleted: true } : order);
+  res.json(order);
+}));
+app.delete('/api/orders/:id', auth, roles('owner','billing','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const out = await store.deleteOrder(req.params.id, req.restaurantId);
+  if (!out) return res.status(404).json({ error: 'Order not found' });
+  emit(req.restaurantId, 'order:status', { id: out.id, deleted: true });
+  res.json(out);
+}));
+// Backup / export — owner exports own hotel, superadmin exports everything.
+app.get('/api/backup', auth, roles('owner','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const data = await store.exportData(req.user.role === 'superadmin' && !req.query.restaurantId ? null : req.restaurantId);
+  res.setHeader('Content-Disposition', `attachment; filename="smartrestro-backup-${new Date().toISOString().slice(0,10)}.json"`);
+  res.json(data);
+}));
+
+app.get('/api/analytics', auth, roles('owner', 'superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const orders = (await store.orders(req.restaurantId)).filter((o) => o.status !== 'Cancelled').map((o) => ({ ...o, createdAt: new Date(o.createdAt) }));
+  const now = new Date(); const startOf = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const sum = (l) => l.reduce((s, o) => s + o.total, 0);
+  const popular = {};
+  orders.forEach((o) => o.items.forEach((i) => { popular[i.name] = (popular[i.name] || 0) + i.qty; }));
+  const last7 = [...Array(7)].map((_, i) => { const d = startOf(new Date(now - (6 - i) * 864e5)); const next = new Date(d.getTime() + 864e5);
+    return { day: d.toLocaleDateString('en-IN', { weekday: 'short' }), revenue: sum(orders.filter((o) => o.createdAt >= d && o.createdAt < next)) }; });
+  res.json({ todayRevenue: sum(orders.filter((o) => o.createdAt >= startOf(now))), weekRevenue: sum(orders.filter((o) => o.createdAt >= new Date(now - 7 * 864e5))),
+    monthRevenue: sum(orders.filter((o) => o.createdAt >= new Date(now - 30 * 864e5))), totalOrders: orders.length,
+    completedOrders: orders.filter((o) => o.status === 'Completed').length, pendingOrders: orders.filter((o) => ['Pending', 'Accepted', 'Preparing'].includes(o.status)).length,
+    popularItems: Object.entries(popular).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([name, qty]) => ({ name, qty })), last7 });
+}));
+
+app.get('/api/admin/restaurants', auth, roles('superadmin'), wrap(async (_, res) => res.json(await store.allRestaurants())));
+app.get('/api/admin/restaurants/:id', auth, roles('superadmin'), wrap(async (req,res)=>{ const r=await store.restaurantDetail(req.params.id); if(!r) return res.status(404).json({error:'Restaurant not found'}); res.json(r); }));
+app.patch('/api/admin/restaurants/:id', auth, roles('superadmin'), wrap(async (req, res) => {
+  if(req.body.plan && !['free','basic','pro'].includes(req.body.plan)) throw new Error('Invalid plan');
+  if(req.body.subscriptionStatus && !['active','paused'].includes(req.body.subscriptionStatus)) throw new Error('Invalid status');
+  if(!await store.restaurantById(req.params.id)) return res.status(404).json({error:'Restaurant not found'});
+  const upd=await store.updateRestaurant(req.params.id, { plan: req.body.plan, subscriptionStatus: req.body.subscriptionStatus, name:req.body.name, address:req.body.address, phone:req.body.phone }); res.json(await store.restaurantDetail(upd.id));
+}));
+app.post('/api/admin/restaurants/:id/reset-owner-password', auth, roles('superadmin'), wrap(async (req,res)=>{
+  const detail=await store.restaurantDetail(req.params.id); if(!detail) return res.status(404).json({error:'Restaurant not found'});
+  if(!detail.owner) return res.status(404).json({error:'Owner not found'});
+  const password=req.body.password || ('Smart@'+crypto.randomBytes(4).toString('hex'));
+  if(password.length<6) throw new Error('Password 6+ required');
+  await store.resetUserPassword(detail.owner.id, await bcrypt.hash(password,10));
+  res.json({ok:true, ownerEmail:detail.owner.email, temporaryPassword: req.body.password?undefined:password});
+}));
+
+app.post('/api/admin/restaurants', auth, roles('superadmin'), wrap(async (req, res) => {
+  const out = await createHotel(req, req.body);
+  res.status(201).json({ restaurant: await store.restaurantDetail(out.restaurant.id), owner: publicUser(out.user), ownerPassword: out.ownerPassword, email: out.email });
+}));
+app.get('/api/admin/email-outbox', auth, roles('superadmin'), wrap(async (_, res) => res.json(await store.emailOutbox())));
+app.get('/api/admin/backup', auth, roles('superadmin'), wrap(async (_, res) => {
+  res.setHeader('Content-Disposition', `attachment; filename="smartrestro-full-backup-${new Date().toISOString().slice(0,10)}.json"`);
+  res.json(await store.exportData(null));
+}));
+
+app.get('/api/admin/stats', auth, roles('superadmin'), wrap(async (_, res) => res.json(await store.stats())));
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const dist = path.join(__dirname, '../../frontend/dist');
+if (fs.existsSync(dist)) {
+  app.use(express.static(dist, { maxAge: '7d', immutable: true, index: false }));
+  app.get('*', (req, res, next) => { if (req.path.startsWith('/api')) return next(); res.setHeader('Cache-Control', 'no-cache'); res.sendFile(path.join(dist, 'index.html')); });
+}
+const PORT = process.env.PORT || 4000;
+await seedSuperAdmin().catch((e) => console.error('seed', e));
+if (process.env.NODE_ENV !== 'test') server.listen(PORT, () => console.log(`SmartRestro API on :${PORT}`));
+export { app, server };
