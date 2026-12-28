@@ -234,3 +234,19 @@ test('concurrency: idempotency, history, bill request, split payments', async ()
   assert.equal(backup.data.orderPayments.filter(p=>p.orderId===oid).length,2);
   assert.ok(backup.data.orderStatusHistory.some(h=>h.orderId===oid&&h.event==='bill_requested'));
 });
+
+test('whatsapp bill: save customer phone, bill carries it, tenant-safe', async () => {
+  const bTok=(await call('/api/auth/login',{method:'POST',body:{email:'b1@shree.in',password:'billing123'}})).data.token;
+  const otherTok=(await call('/api/auth/login',{method:'POST',body:{email:'other@hotel.in',password:'other123'}})).data.token;
+  const orders=(await call('/api/orders',{},ownerToken)).data;
+  const oid=orders[0].id;
+  // +91 / spaces normalised to 10 digits
+  const saved=await call(`/api/orders/${oid}/customer-phone`,{method:'PATCH',body:{customerPhone:'+91 98765 43210'}},bTok);
+  assert.equal(saved.status,200); assert.equal(saved.data.customerPhone,'9876543210');
+  // bill API (owner/billing) must include the number for the wa.me link
+  const bill=await call(`/api/orders/${oid}/bill`,{},bTok);
+  assert.equal(bill.data.customerPhone,'9876543210');
+  // invalid numbers rejected, other hotel cannot touch it
+  assert.equal((await call(`/api/orders/${oid}/customer-phone`,{method:'PATCH',body:{customerPhone:'12345'}},bTok)).status,400);
+  assert.equal((await call(`/api/orders/${oid}/customer-phone`,{method:'PATCH',body:{customerPhone:'9876543210'}},otherTok)).status,404);
+});
