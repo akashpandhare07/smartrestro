@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
 import { T, catName, statusName, roleName } from './i18n';
 const inr=(p:number)=>'₹'+(p/100).toLocaleString('en-IN',{maximumFractionDigits:0});
+const newRequestId=()=> (crypto as any).randomUUID ? crypto.randomUUID() : 'req-'+Date.now().toString(36)+Math.random().toString(36).slice(2,10);
 const waPhone=(raw:any)=>{let d=String(raw||'').replace(/\D/g,'');if(d.length===12&&d.startsWith('91'))d=d.slice(2);if(d.length===11&&d.startsWith('0'))d=d.slice(1);return d.length===10?'91'+d:'';};
 async function api(path:string,opts:any={},token?:string){const r=await fetch('/api'+path,{method:opts.method||'GET',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:opts.body?JSON.stringify(opts.body):undefined});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||'Request failed');return d;}
 function idbSet(k:string,v:any){try{const q=indexedDB.open('smartrestro',1);q.onupgradeneeded=()=>q.result.createObjectStore('kv');q.onsuccess=()=>{q.result.transaction('kv','readwrite').objectStore('kv').put(v,k);};}catch{}}
@@ -15,7 +16,9 @@ export default function App(){
  const [stats,setStats]=useState<any>(null),[staff,setStaff]=useState<any[]>([]),[adminList,setAdminList]=useState<any[]>([]),[tables,setTables]=useState<any[]>([]);
  const [cart,setCart]=useState<any>({}),[extraFor,setExtraFor]=useState<string|null>(null),[extraCart,setExtraCart]=useState<any>({});
  const [adminDetail,setAdminDetail]=useState<any>(null),[msg,setMsg]=useState(''),[form,setForm]=useState<any>({}),[sub,setSub]=useState<any>(null);
- const [forgot,setForgot]=useState(0); // 0=login, 1=enter email, 2=enter OTP + new password
+ const [forgot,setForgot]=useState(0);const [placing,setPlacing]=useState(false),[payBusy,setPayBusy]=useState(''),[payAmt,setPayAmt]=useState<any>({});
+ const orderKeyRef=useRef({sig:'',key:''});
+ const orderRequestId=(sig:string)=>{if(orderKeyRef.current.sig!==sig)orderKeyRef.current={sig,key:newRequestId()};return orderKeyRef.current.key;}; // 0=login, 1=enter email, 2=enter OTP + new password
  const F=(k:string)=>(e:any)=>setForm((f:any)=>({...f,[k]:e.target.type==='checkbox'?e.target.checked:e.target.value}));
  const load=async()=>{if(!token||menuSlug)return;try{const me=await api('/auth/me',{},token);setUser(me.user);setRestaurant(me.restaurant);
    if(me.user.role==='superadmin'){const [list,st]=await Promise.all([api('/admin/restaurants',{},token),api('/admin/stats',{},token)]);setAdminList(list);setStats(st);setView('admin');return;}
@@ -28,7 +31,7 @@ export default function App(){
    setView((v:string)=>v==='dashboard'&&me.user.role==='waiter'?'orders':v==='dashboard'&&me.user.role==='billing'?'billing':v==='dashboard'&&me.user.role==='kitchen'?'kitchen':v);
  }catch(e:any){setMsg(e.message);}};
  useEffect(()=>{load();},[token]);
- useEffect(()=>{if(!restaurant?.id||!token)return;const s=io({transports:['websocket','polling'],auth:{token}});s.on('connect',()=>s.emit('join',restaurant.id));s.on('order:new',load);s.on('order:status',load);return()=>{s.disconnect();};},[restaurant?.id,token]);
+ useEffect(()=>{if(!restaurant?.id||!token)return;const s=io({transports:['websocket','polling'],auth:{token}});s.on('connect',()=>s.emit('join',restaurant.id));s.on('order:new',load);s.on('order:status',load);s.on('bill:requested',load);s.on('payment:completed',load);s.on('payment:partial',load);return()=>{s.disconnect();};},[restaurant?.id,token]);
  if(menuSlug)return <PublicMenu slug={menuSlug} table={params.get('table')||'1'} t={t} lang={lang} setLang={setLang}/>;
  const login=async(e:any)=>{e.preventDefault();try{const d=await api('/auth/login',{method:'POST',body:form});localStorage.setItem('token',d.token);setToken(d.token);}catch(x:any){setMsg(x.message);}};
  const logout=()=>{localStorage.removeItem('token');setToken('');setUser(null);setView('dashboard');};
@@ -115,16 +118,24 @@ export default function App(){
      <input className="input !w-48" placeholder={t.customerName} onChange={F('customerName')}/>
      <input className="input !w-56" placeholder={t.customerPhone} inputMode="tel" onChange={F('customerPhone')}/></div>
      {cartPicker(cart,setCart)}
-     <button className="btn mt-3" disabled={!Object.values(cart).some((q:any)=>q>0)} onClick={async()=>{try{await api('/orders',{method:'POST',body:{tableNo:form.tableNo||'1',customerName:form.customerName||'Guest',customerPhone:form.customerPhone||'',items:Object.entries(cart).filter(([,q]:any)=>q>0).map(([menuItemId,qty])=>({menuItemId,qty}))}},token);setCart({});setMsg(t.orderPlaced+' ✓');load();}catch(e:any){setMsg(e.message);}}}>{t.placeToKitchen}</button></div>}
+     <button className="btn mt-3" disabled={placing||!Object.values(cart).some((q:any)=>q>0)} onClick={async()=>{if(placing)return;setPlacing(true);try{const items=Object.entries(cart).filter(([,q]:any)=>q>0).map(([menuItemId,qty])=>({menuItemId,qty}));
+     await api('/orders',{method:'POST',body:{tableNo:form.tableNo||'1',customerName:form.customerName||'Guest',customerPhone:form.customerPhone||'',requestId:orderRequestId(JSON.stringify([form.tableNo,items])),items}},token);
+     orderKeyRef.current={sig:'',key:''};setCart({});setMsg(t.orderPlaced+' ✓');load();}catch(e:any){setMsg(e.message);}finally{setPlacing(false);}}}>{t.placeToKitchen}</button></div>}
     <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">{orders.filter(o=>view!=='kitchen'||['Pending','Accepted','Preparing','Ready'].includes(o.status)).map(o=><div key={o.id} className={`card order-card ${extraFor===o.id?'md:col-span-2 xl:col-span-3':''}`}>
      <div className="flex justify-between items-center"><b className="text-lg">🪑 {t.table} {o.tableNo}</b><span className="badge">{statusName(t,o.status)}</span></div>
      <p className="text-sm text-stone-500">{o.customerName}{o.customerPhone?' · 📱 '+o.customerPhone:''} · {new Date(o.createdAt).toLocaleString('en-IN')} · {o.invoiceNo}</p>
      {o.items.map((i:any)=><p key={i.id} className="flex items-center gap-2"><span className="flex-1">{i.qty} × {i.name}</span><span>{inr(i.price*i.qty)}</span>
        {(user.role==='owner'||user.role==='waiter'||user.role==='billing')&&o.paymentStatus!=='paid'&&<button title={t.delete} className="text-red-600 font-black" onClick={async()=>{if(confirm(t.confirmDeleteItem)){try{await api(`/orders/${o.id}/items/${i.id}`,{method:'DELETE'},token);setMsg(t.itemDeleted);load();}catch(e:any){setMsg(e.message);}}}}>✕</button>}</p>)}
-     <p className="font-black border-t pt-2 mt-2">{t.total}: {inr(o.total)} <span className="badge">{o.paymentStatus==='paid'?t.paid:t.pending} · {o.paymentMethod}</span></p>
+     <p className="font-black border-t pt-2 mt-2">{t.total}: {inr(o.total)} <span className="badge">{o.paymentStatus==='paid'?t.paid:o.paymentStatus==='partially_paid'?t.partiallyPaid:t.pending} · {o.paymentMethod}</span>
+      {o.billStatus==='requested'&&<span className="badge !bg-amber-200">🧾 {t.billRequested}</span>}</p>
+     {(o.amountPaid>0)&&<p className="text-sm">{t.amountPaid}: <b>{inr(o.amountPaid)}</b> · {t.balanceDue}: <b className="text-orange-600">{inr(o.balanceDue??Math.max(0,o.total-o.amountPaid))}</b></p>}
+     {(o.payments||[]).map((pay:any)=><p key={pay.id} className="text-xs text-stone-500">💳 {inr(pay.amount)} · {pay.method} · {new Date(pay.createdAt).toLocaleString('en-IN')}</p>)}
      <div className="flex gap-2 flex-wrap mt-3">
       {(user.role==='owner'||user.role==='kitchen')&&['Accepted','Preparing','Ready','Completed'].map(s=><button key={s} className="btn2 !py-1 !px-2 text-sm" onClick={()=>setStatus(o,s)}>{statusName(t,s)}</button>)}
       {(user.role==='owner'||user.role==='waiter')&&o.paymentStatus!=='paid'&&!['Completed','Cancelled'].includes(o.status)&&<button className="btn !py-1 !px-2 text-sm" onClick={()=>{setExtraFor(extraFor===o.id?null:o.id);setExtraCart({});}}>➕ {t.addExtra}</button>}
+      {o.paymentStatus!=='paid'&&o.billStatus!=='requested'&&<button className="btn2 !py-1 !px-2 text-sm" onClick={async()=>{try{await api(`/orders/${o.id}/request-bill`,{method:'POST',body:{}},token);setMsg(t.billRequested+' ✓');load();}catch(e:any){setMsg(e.message);}}}>🧾 {t.requestBill}</button>}
+      {(user.role==='owner'||user.role==='billing')&&o.paymentStatus!=='paid'&&<span className="flex gap-1 items-center"><input className="input !w-28 !py-1" type="number" min="1" placeholder={t.splitAmount} value={payAmt[o.id]||''} onChange={e=>setPayAmt((x:any)=>({...x,[o.id]:e.target.value}))}/>
+      <button className="btn !py-1 !px-2 text-sm" disabled={payBusy===o.id||!(Number(payAmt[o.id])>0)} onClick={async()=>{setPayBusy(o.id);try{await api(`/orders/${o.id}/payments`,{method:'POST',body:{amountPaise:Math.round(Number(payAmt[o.id])*100),method:'cash',requestId:newRequestId()}},token);setPayAmt((x:any)=>({...x,[o.id]:''}));setMsg(t.paid+' ✓');load();}catch(e:any){setMsg(e.message);}finally{setPayBusy('');}}}>{t.splitPayment}</button></span>}
       {(user.role==='owner'||user.role==='billing')&&o.paymentStatus!=='paid'&&<><button className="btn !py-1 !px-2 text-sm" onClick={()=>pay(o,'cash')}>{t.cashPaid}</button><button className="btn !py-1 !px-2 text-sm !bg-stone-900" onClick={()=>pay(o,'online')}>{t.payOnline}</button></>}
       {(user.role==='owner'||user.role==='billing')&&<button className="btn2 !py-1 !px-2 text-sm" onClick={()=>window.print()}>🖨 {t.receipt}</button>}
       {(user.role==='owner'||user.role==='billing')&&<button type="button" className="btn !py-1 !px-2 text-sm !bg-green-600" onClick={()=>sendWhatsAppBill(o)}>💬 {t.whatsappBill}</button>}
@@ -213,22 +224,29 @@ export default function App(){
   </main></div>);
 }
 function PublicMenu({slug,table,t,lang,setLang}:any){
- const [data,setData]=useState<any>(null),[cart,setCart]=useState<any>({}),[name,setName]=useState(''),[phone,setPhone]=useState(''),[placed,setPlaced]=useState<any>(null),[err,setErr]=useState('');
+ const [data,setData]=useState<any>(null),[cart,setCart]=useState<any>({}),[name,setName]=useState(''),[phone,setPhone]=useState(''),[placed,setPlaced]=useState<any>(null),[err,setErr]=useState(''),[placing,setPlacing]=useState(false);
+ const keyRef=useRef({sig:'',key:''});const requestIdFor=(sig:string)=>{if(keyRef.current.sig!==sig)keyRef.current={sig,key:newRequestId()};return keyRef.current.key;};
  useEffect(()=>{api(`/public/menu/${slug}`).then(d=>{setData(d);idbSet('menu:'+slug,d);}).catch(e=>setErr(e.message));},[]);
- useEffect(()=>{if(!placed)return;const s=io({transports:['websocket','polling']});s.on('connect',()=>s.emit('joinOrder',placed.id));s.on('order:status',(o:any)=>{if(o.id===placed.id&&!o.deleted)setPlaced((p:any)=>({...p,...o}));});return()=>{s.disconnect();};},[placed?.id]);
+ useEffect(()=>{if(!placed)return;const s=io({transports:['websocket','polling']});s.on('connect',()=>s.emit('joinOrder',placed.id));const upd=(o:any)=>{if(o.id===placed.id&&!o.deleted)setPlaced((p:any)=>({...p,...o}));};s.on('order:status',upd);s.on('bill:requested',upd);s.on('payment:completed',upd);s.on('payment:partial',upd);return()=>{s.disconnect();};},[placed?.id]);
  const total=useMemo(()=>Object.values(cart).reduce((s:number,c:any)=>s+c.price*c.qty,0),[cart]);
  if(err)return<div className="p-8 text-center">❌ {err}</div>; if(!data)return<div className="p-8 text-center">{t.loadingMenu}</div>;
  const add=(item:any,d:number)=>setCart((c:any)=>{const cur=c[item.id]||{...item,qty:0};const qty=Math.max(0,cur.qty+d);const n={...c,[item.id]:{...cur,qty}};if(!qty)delete n[item.id];return n;});
  return(<div className="max-w-2xl mx-auto p-4 pb-32">
   <header className="hero text-white rounded-[2rem] p-6 mb-4 shadow-2xl"><div className="flex justify-between gap-2"><h1 className="text-3xl font-black">🍽️ {data.restaurant.name}</h1><LangBar lang={lang} setLang={setLang} light/></div>
   <p>{data.restaurant.address}</p><p className="inline-block glass rounded-full px-4 py-1 font-black mt-2">🪑 {t.table.toUpperCase()} {table}</p></header>
-  {placed&&<div className="card !bg-green-50 mb-4"><b>✅ {t.orderPlacedTable} {placed.tableNo}</b> {t.status}: <span className="badge">{statusName(t,placed.status)}</span> · {placed.invoiceNo} · {inr(placed.total)}</div>}
+  {placed&&<div className="card !bg-green-50 mb-4"><b>✅ {t.orderPlacedTable} {placed.tableNo}</b> {t.status}: <span className="badge">{statusName(t,placed.status)}</span> · {placed.invoiceNo} · {inr(placed.total)}
+   {placed.amountPaid>0&&<span> · {t.amountPaid} {inr(placed.amountPaid)} · {t.balanceDue} {inr(placed.balanceDue??placed.total-placed.amountPaid)}</span>}
+   {placed.paymentStatus==='paid'?<span className="badge ml-2">✅ {t.paid}</span>:placed.billStatus==='requested'
+     ?<span className="badge !bg-amber-200 ml-2">🧾 {t.billRequested}</span>
+     :<button className="btn !py-1 !px-3 text-sm ml-2" onClick={async()=>{try{const o=await api(`/public/orders/${placed.id}/request-bill`,{method:'POST',body:{}});setPlaced((p:any)=>({...p,...o}));}catch(e:any){setErr(e.message);}}}>🧾 {t.requestBill}</button>}</div>}
   {data.categories.filter((c:any)=>c.items.length).map((c:any)=><section key={c.id} className="mb-5"><h2 className="text-xl font-black mb-2">{catName(t,c.name)}</h2>
    {c.items.map((i:any)=><div key={i.id} className="card mb-2 flex gap-3 items-center">{i.imageUrl&&<img src={i.imageUrl} loading="lazy" className="w-16 h-16 object-cover rounded-xl"/>}
    <div className="flex-1"><b>{i.veg?'🟢':'🔴'} {i.name}</b><p className="text-sm text-stone-500">{i.description}</p><b className="text-orange-600">{inr(i.price)}</b></div>
    <div className="flex items-center gap-2"><button className="btn2 !px-3" onClick={()=>add(i,-1)}>−</button><b>{cart[i.id]?.qty||0}</b><button className="btn !px-3" onClick={()=>add(i,1)}>+</button></div></div>)}</section>)}
   <div className="fixed bottom-0 left-0 right-0 bg-white/95 backdrop-blur border-t p-4 shadow-2xl"><div className="max-w-2xl mx-auto flex gap-2 flex-wrap">
    <input className="input !w-36" placeholder={t.yourName} value={name} onChange={e=>setName(e.target.value)}/><input className="input !w-36" placeholder={t.phone} value={phone} onChange={e=>setPhone(e.target.value)}/>
-   <button className="btn flex-1" disabled={!total} onClick={async()=>{try{const o=await api('/public/orders',{method:'POST',body:{slug,tableNo:table,customerName:name||'Guest',customerPhone:phone,items:Object.values(cart).map((c:any)=>({menuItemId:c.id,qty:c.qty}))}});setPlaced(o);setCart({});}catch(e:any){setErr(e.message);}}}>{t.placeOrder} · {t.table} {table} · {t.total} {inr(total)}</button>
+   <button className="btn flex-1" disabled={!total||placing} onClick={async()=>{if(placing)return;setPlacing(true);try{const items=Object.values(cart).map((c:any)=>({menuItemId:c.id,qty:c.qty}));
+     const o=await api('/public/orders',{method:'POST',body:{slug,tableNo:table,customerName:name||'Guest',customerPhone:phone,requestId:requestIdFor(JSON.stringify([table,items])),items}});
+     keyRef.current={sig:'',key:''};setPlaced(o);setCart({});}catch(e:any){setErr(e.message);}finally{setPlacing(false);}}}>{t.placeOrder} · {t.table} {table} · {t.total} {inr(total)}</button>
   </div></div></div>);
 }
