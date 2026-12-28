@@ -180,3 +180,57 @@ test('subscription plans: expiry blocks, manual + razorpay renew', async () => {
   assert.equal(free.data.subscription.plan, 'free'); assert.equal(free.data.subscription.expiresAt, null);
   assert.equal((await call('/api/orders', {}, ownerToken)).status, 200);
 });
+
+test('concurrency: idempotency, history, bill request, split payments', async () => {
+  // free plan again after subscription test; waiter password is waiter456
+  const wTok=(await call('/api/auth/login',{method:'POST',body:{email:'w1@shree.in',password:'waiter456'}})).data.token;
+  const bTok=(await call('/api/auth/login',{method:'POST',body:{email:'b1@shree.in',password:'billing123'}})).data.token;
+  const otherTok=(await call('/api/auth/login',{method:'POST',body:{email:'other@hotel.in',password:'other123'}})).data.token;
+  const slug=(await call(`/api/admin/restaurants/${hotelId}`,{},superToken)).data.slug;
+  // 5 simultaneous identical QR submissions (same requestId, fake client price) -> ONE order, backend total
+  const body={slug,tableNo:'1',customerName:'Conc',items:[{menuItemId:itemId,qty:2,price:1}],requestId:'req-conc-1'};
+  const rs=await Promise.all([...Array(5)].map(()=>call('/api/public/orders',{method:'POST',body})));
+  const ids=new Set(rs.map(r=>r.data.id));
+  assert.equal(ids.size,1); assert.equal(rs.filter(r=>r.status===201).length,1);
+  assert.equal(rs[0].data.total,24900*2);
+  const oid=rs[0].data.id;
+  // different requestIds at other tables in parallel -> independent orders
+  const multi=await Promise.all(['2','3','4'].map((tableNo,i)=>call('/api/public/orders',{method:'POST',body:{slug,tableNo,items:[{menuItemId:item2Id,qty:1}],requestId:'req-table-'+i}})));
+  assert.equal(new Set(multi.map(r=>r.data.id)).size,3);
+  assert.ok(multi.every(r=>r.status===201));
+  // status flow + history, backward rejected, repeat is no-op
+  assert.equal((await call(`/api/orders/${oid}/status`,{method:'PATCH',body:{status:'Preparing'}},ownerToken)).status,200);
+  assert.equal((await call(`/api/orders/${oid}/status`,{method:'PATCH',body:{status:'Pending'}},ownerToken)).status,400);
+  assert.equal((await call(`/api/orders/${oid}/status`,{method:'PATCH',body:{status:'Ready'}},ownerToken)).status,200);
+  const hist=(await call('/api/orders',{},ownerToken)).data.find(o=>o.id===oid).statusHistory;
+  assert.deepEqual(hist.filter(h=>h.event==='status'||h.event==='created').map(h=>h.toStatus),['Pending','Preparing','Ready']);
+  // bill request: customer, idempotent, visible to billing; cross-tenant blocked
+  const br=await call(`/api/public/orders/${oid}/request-bill`,{method:'POST',body:{}});
+  assert.equal(br.data.billStatus,'requested'); assert.equal(br.data.balanceDue,49800);
+  assert.equal((await call(`/api/public/orders/${oid}/request-bill`,{method:'POST',body:{}})).data.duplicate,true);
+  assert.equal((await call(`/api/orders/${oid}/request-bill`,{method:'POST',body:{}},otherTok)).status,404);
+  const bill=await call(`/api/orders/${oid}/bill`,{},bTok);
+  assert.equal(bill.data.bill.status,'requested'); assert.equal(bill.data.balanceDue,49800);
+  // split payment 200 + 298 rupees; duplicate key/txn never double-counts; overpay rejected
+  const p1=await call(`/api/orders/${oid}/payments`,{method:'POST',body:{amountPaise:20000,method:'upi',transactionId:'txn-split-1',requestId:'pay-1'}},bTok);
+  assert.equal(p1.status,201); assert.equal(p1.data.order.paymentStatus,'partially_paid'); assert.equal(p1.data.order.balanceDue,29800);
+  const dup=await call(`/api/orders/${oid}/payments`,{method:'POST',body:{amountPaise:20000,method:'upi',transactionId:'txn-split-1',requestId:'pay-1'}},bTok);
+  assert.equal(dup.data.duplicate,true); assert.equal(dup.data.order.amountPaid,20000);
+  assert.equal((await call(`/api/orders/${oid}/payments`,{method:'POST',body:{amountPaise:999999,method:'cash'}},bTok)).status,400);
+  assert.equal((await call(`/api/orders/${oid}/payments`,{method:'POST',body:{amountPaise:100,method:'cash'}},otherTok)).status,404);
+  assert.equal((await call(`/api/orders/${oid}/payments`,{method:'POST',body:{amountPaise:100,method:'cash'}},wTok)).status,403);
+  // simultaneous split payments racing for the remaining balance: exactly one wins the last chunk
+  const race=await Promise.all([...Array(4)].map((_,i)=>call(`/api/orders/${oid}/payments`,{method:'POST',body:{amountPaise:29800,method:'cash',requestId:'pay-race-'+i}},bTok)));
+  assert.equal(race.filter(r=>r.status===201).length,1);
+  const final=(await call(`/api/orders/${oid}/bill`,{},bTok)).data;
+  assert.equal(final.paymentStatus,'paid'); assert.equal(final.amountPaid,49800); assert.equal(final.balanceDue,0);
+  assert.equal(final.bill.status,'paid'); assert.equal(final.payments.length,2);
+  // double-pay guard on legacy /pay and delete protection for paid order
+  assert.equal((await call(`/api/orders/${oid}/pay`,{method:'POST',body:{method:'cash'}},bTok)).data.alreadyPaid,true);
+  assert.equal((await call(`/api/orders/${oid}`,{method:'DELETE'},ownerToken)).status,400);
+  // backup carries bills/payments/history
+  const backup=await call('/api/backup',{},ownerToken);
+  assert.ok(backup.data.bills.some(b=>b.orderId===oid&&b.status==='paid'));
+  assert.equal(backup.data.orderPayments.filter(p=>p.orderId===oid).length,2);
+  assert.ok(backup.data.orderStatusHistory.some(h=>h.orderId===oid&&h.event==='bill_requested'));
+});
