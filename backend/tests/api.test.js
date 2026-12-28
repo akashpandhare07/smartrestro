@@ -250,3 +250,116 @@ test('whatsapp bill: save customer phone, bill carries it, tenant-safe', async (
   assert.equal((await call(`/api/orders/${oid}/customer-phone`,{method:'PATCH',body:{customerPhone:'12345'}},bTok)).status,400);
   assert.equal((await call(`/api/orders/${oid}/customer-phone`,{method:'PATCH',body:{customerPhone:'9876543210'}},otherTok)).status,404);
 });
+
+test('weekly backup email: owner own-hotel only, superadmin full, no duplicates', async () => {
+  const { runWeeklyBackups } = await import('../src/index.js');
+  const zlib = await import('zlib');
+  const mails = [];
+  const fakeTransport = { sendMail: async (m) => { mails.push(m); return { messageId: 'fake-' + mails.length }; } };
+  const monday = new Date('2026-12-28T04:00:00+05:30'); // Monday after 03:00 IST
+  const first = await runWeeklyBackups({ now: monday, transport: fakeTransport });
+  assert.equal(first.slotKey, '2026-12-28');
+  assert.equal(first.sent, 3); // Hotel Shree owner + Other Hotel owner + superadmin
+  assert.equal(mails.length, 3);
+  const byTo = Object.fromEntries(mails.map(m => [m.to, m]));
+  const unzip = (m) => JSON.parse(zlib.gunzipSync(m.attachments[0].content).toString());
+  // owner backup: ONLY own hotel, no password hashes, no other hotel data
+  const shree = unzip(byTo['owner@shree.in']);
+  assert.equal(shree.restaurants.length, 1); assert.equal(shree.restaurants[0].name, 'Hotel Shree');
+  assert.ok(shree.users.every(u => u.restaurantId === hotelId));
+  assert.ok(shree.orders.every(o => o.restaurantId === hotelId));
+  assert.ok(!JSON.stringify(shree).includes('passwordHash'));
+  assert.ok(byTo['owner@shree.in'].attachments[0].filename.endsWith('.json.gz'));
+  const other = unzip(byTo['other@hotel.in']);
+  assert.equal(other.restaurants.length, 1); assert.equal(other.restaurants[0].name, 'Other Hotel');
+  assert.ok(other.orders.every(o => o.restaurantId !== hotelId));
+  // superadmin backup: all hotels
+  const full = unzip(byTo['akashpandhare8530@gmail.com']);
+  assert.equal(full.restaurants.length, 2);
+  // same week again (restart / hourly check): DB slot blocks duplicates
+  const again = await runWeeklyBackups({ now: monday, transport: fakeTransport });
+  assert.equal(again.sent, 0); assert.equal(again.skipped, 3); assert.equal(mails.length, 3);
+  // next Monday: sends again
+  const nextWeek = await runWeeklyBackups({ now: new Date('2027-01-04T04:00:00+05:30'), transport: fakeTransport });
+  assert.equal(nextWeek.slotKey, '2027-01-04'); assert.equal(nextWeek.sent, 3); assert.equal(mails.length, 6);
+  // manual endpoints: owner sends own backup now (SMTP unset in tests -> queued);
+  // waiter forbidden; runs list is superadmin-only
+  const manual = await call('/api/backup/email-now', { method:'POST', body:{} }, ownerToken);
+  assert.equal(manual.status, 200); assert.equal(manual.data.sent, false); assert.equal(manual.data.status, 'queued');
+  assert.equal(manual.data.restaurantId, hotelId);
+  const wTok = (await call('/api/auth/login', { method:'POST', body:{ email:'w1@shree.in', password:'waiter456' } })).data.token;
+  assert.equal((await call('/api/backup/email-now', { method:'POST', body:{} }, wTok)).status, 403);
+  const runs = await call('/api/admin/backup/runs', {}, superToken);
+  assert.equal(runs.data.enabled, true); assert.ok(runs.data.nextBackupAt);
+  assert.ok(runs.data.runs.some(r => r.kind === 'weekly-owner' && r.status === 'sent' && r.toEmail === 'owner@shree.in'));
+  assert.ok(runs.data.runs.some(r => r.kind === 'weekly-superadmin' && r.status === 'sent'));
+  assert.equal((await call('/api/admin/backup/runs', {}, ownerToken)).status, 403);
+  const adminManual = await call('/api/admin/backup/email-now', { method:'POST', body:{} }, superToken);
+  assert.equal(adminManual.status, 200); assert.equal(adminManual.data.results.length, 3);
+});
+
+test('15-day free trial: default onboarding, once only, expiry blocks, renew', async () => {
+  const { store } = await import('../src/db.js');
+  // new hotel with no plan specified starts the 15-day free trial
+  const created = await call('/api/admin/restaurants', { method:'POST', body:{ restaurantName:'Trial Hotel', name:'Trial Owner', email:'trial@hotel.in', password:'trial123' } }, superToken);
+  assert.equal(created.status, 201);
+  const trialId = created.data.restaurant.id;
+  assert.equal(created.data.restaurant.plan, 'trial');
+  assert.ok(created.data.restaurant.trialUsedAt);
+  const trialToken = (await call('/api/auth/login', { method:'POST', body:{ email:'trial@hotel.in', password:'trial123' } })).data.token;
+  let sub = (await call('/api/subscription', {}, trialToken)).data;
+  assert.equal(sub.plan, 'trial'); assert.equal(sub.expired, false);
+  assert.ok(sub.daysLeft >= 14 && sub.daysLeft <= 15, `daysLeft=${sub.daysLeft}`);
+  assert.equal(sub.trialEligible, false); assert.ok(sub.trialUsedAt);
+  assert.equal(sub.plans.find(p => p.id === 'trial').days, 15);
+  assert.equal(sub.plans.find(p => p.id === 'trial').pricePaise, 0);
+  assert.equal(sub.payments[0].plan, 'trial'); assert.equal(sub.payments[0].amount, 0);
+  assert.equal(sub.payments[0].days, 15); assert.equal(sub.payments[0].method, 'trial');
+  assert.equal((await call('/api/orders', {}, trialToken)).status, 200);
+  // trial can never be started again — owner, superadmin assign, or PATCH
+  const again = await call('/api/subscription/trial', { method:'POST', body:{} }, trialToken);
+  assert.equal(again.status, 400); assert.equal(again.data.code, 'TRIAL_ALREADY_USED');
+  assert.equal((await call(`/api/admin/restaurants/${trialId}/subscription`, { method:'POST', body:{ plan:'trial' } }, superToken)).status, 400);
+  assert.equal((await call(`/api/admin/restaurants/${trialId}`, { method:'PATCH', body:{ plan:'trial' } }, superToken)).status, 400);
+  // trial is not a paid checkout
+  assert.equal((await call('/api/subscription/checkout', { method:'POST', body:{ plan:'trial' } }, trialToken)).status, 400);
+  // trial expiry blocks the hotel; owner can still login and renew
+  await store.updateRestaurant(trialId, { planExpiresAt: new Date(Date.now() - 864e5).toISOString() });
+  const blocked = await call('/api/orders', {}, trialToken);
+  assert.equal(blocked.status, 403); assert.equal(blocked.data.code, 'SUBSCRIPTION_EXPIRED');
+  assert.equal((await call('/api/auth/login', { method:'POST', body:{ email:'trial@hotel.in', password:'trial123' } })).status, 200);
+  sub = (await call('/api/subscription', {}, trialToken)).data;
+  assert.equal(sub.expired, true); assert.equal(sub.daysLeft, 0);
+  assert.equal((await call('/api/subscription/trial', { method:'POST', body:{} }, trialToken)).status, 400);
+  const renewed = await call(`/api/admin/restaurants/${trialId}/subscription`, { method:'POST', body:{ plan:'monthly', amount:99900, method:'upi' } }, superToken);
+  assert.equal(renewed.status, 201);
+  assert.ok(renewed.data.subscription.daysLeft >= 29 && renewed.data.subscription.daysLeft <= 30);
+  assert.equal((await call('/api/orders', {}, trialToken)).status, 200);
+  // existing free hotel: owner starts trial once from the Plan page endpoint
+  const freeHotel = await call('/api/admin/restaurants', { method:'POST', body:{ restaurantName:'Free Hotel', name:'Free Owner', email:'free@hotel.in', password:'free1234', plan:'free' } }, superToken);
+  assert.equal(freeHotel.data.restaurant.plan, 'free');
+  assert.equal(freeHotel.data.restaurant.trialUsedAt, null);
+  const freeToken = (await call('/api/auth/login', { method:'POST', body:{ email:'free@hotel.in', password:'free1234' } })).data.token;
+  sub = (await call('/api/subscription', {}, freeToken)).data;
+  assert.equal(sub.trialEligible, true);
+  const started = await call('/api/subscription/trial', { method:'POST', body:{} }, freeToken);
+  assert.equal(started.status, 201);
+  assert.equal(started.data.subscription.plan, 'trial');
+  assert.ok(started.data.subscription.daysLeft >= 14 && started.data.subscription.daysLeft <= 15);
+  assert.equal((await call('/api/subscription/trial', { method:'POST', body:{} }, freeToken)).status, 400);
+  // simultaneous trial starts: exactly one wins
+  await call('/api/admin/restaurants', { method:'POST', body:{ restaurantName:'Race Hotel', name:'Race Owner', email:'race@hotel.in', password:'race1234', plan:'free' } }, superToken);
+  const raceToken = (await call('/api/auth/login', { method:'POST', body:{ email:'race@hotel.in', password:'race1234' } })).data.token;
+  const race = await Promise.all([
+    call('/api/subscription/trial', { method:'POST', body:{} }, raceToken),
+    call('/api/subscription/trial', { method:'POST', body:{} }, raceToken),
+  ]);
+  assert.deepEqual(race.map(r => r.status).sort(), [201, 400]);
+  // paid-active hotel cannot downgrade into a trial; eligibility is kept
+  await call('/api/admin/restaurants', { method:'POST', body:{ restaurantName:'Paid Hotel', name:'Paid Owner', email:'paid@hotel.in', password:'paid1234', plan:'monthly' } }, superToken);
+  const paidToken = (await call('/api/auth/login', { method:'POST', body:{ email:'paid@hotel.in', password:'paid1234' } })).data.token;
+  const downgrade = await call('/api/subscription/trial', { method:'POST', body:{} }, paidToken);
+  assert.equal(downgrade.status, 400); assert.equal(downgrade.data.code, 'PAID_PLAN_ACTIVE');
+  sub = (await call('/api/subscription', {}, paidToken)).data;
+  assert.equal(sub.plan, 'monthly'); assert.equal(sub.trialEligible, true);
+});
