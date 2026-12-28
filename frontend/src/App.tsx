@@ -74,8 +74,13 @@ export default function App(){
  const payPlan=async(plan:string)=>{try{const d=await api('/subscription/checkout',{method:'POST',body:{plan}},token);
    const rz=new (window as any).Razorpay({key:d.razorpay.keyId,amount:d.razorpay.amount,currency:'INR',order_id:d.razorpay.orderId,name:'SmartRestro',description:plan,handler:async(r:any)=>{try{const v=await api('/subscription/razorpay-verify',{method:'POST',body:r},token);setSub(v.subscription);setMsg(t.planUpdated+' ✓');load();}catch(e:any){setMsg(e.message);}}});rz.open();
   }catch(e:any){setMsg(e.message);}};
+ const startTrial=async()=>{try{const d=await api('/subscription/trial',{method:'POST',body:{}},token);setSub(d.subscription);setMsg(t.trial+' ✓');load();}catch(e:any){setMsg(e.message);}};
  const downloadBackup=async()=>{const r=await fetch('/api'+(user.role==='superadmin'?'/admin/backup':'/backup'),{headers:{Authorization:'Bearer '+token}});
    const blob=await r.blob();const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='smartrestro-backup.json';a.click();URL.revokeObjectURL(a.href);};
+ // Weekly backup also arrives by email automatically (owner = own hotel only,
+ // superadmin = all hotels). This button sends one right now to my own email.
+ const emailBackup=async()=>{try{const d=await api('/backup/email-now',{method:'POST',body:{}},token);
+   setMsg((d.sent?t.backupEmailed:t.backupQueued)+' ✓');}catch(x:any){setMsg(x.message);}};
  const cartPicker=(c:any,setC:any,stacked=false)=>{
    const avail=items.filter((i:any)=>i.available);
    if(!avail.length)return <p className="text-sm text-stone-500 bg-orange-50 rounded-xl p-3">{t.noMenuItems}</p>;
@@ -107,7 +112,9 @@ export default function App(){
    <p className="text-xs badge mt-2">{user.name} · {roleName(t,user.role)}</p>
    <nav className="flex md:flex-col gap-2 flex-wrap mt-5">{nav.map(([v,l]:any)=><button key={v} onClick={()=>setView(v)} className={`navbtn ${view===v?'navbtn-active':''}`}>{l}</button>)}</nav>
    <div className="mt-6"><LangBar lang={lang} setLang={setLang} light/></div>
-   {(user.role==='owner'||user.role==='superadmin')&&<button onClick={downloadBackup} className="mt-4 block text-stone-300 underline text-sm">⬇ {t.backup}</button>}
+   {(user.role==='owner'||user.role==='superadmin')&&<><button onClick={downloadBackup} className="mt-4 block text-stone-300 underline text-sm">⬇ {t.backup}</button>
+   <button onClick={emailBackup} className="mt-2 block text-stone-300 underline text-sm">📧 {t.emailBackup}</button>
+   <p className="mt-1 text-xs text-stone-400">{t.weeklyBackupNote}</p></>}
    <button onClick={logout} className="mt-3 text-stone-300 underline text-sm">{t.logout}</button></aside>
   <main className="flex-1 p-4 md:p-8 max-w-6xl mx-auto w-full">
    {msg&&<p className="toast">{msg} <button onClick={()=>setMsg('')}>✕</button></p>}
@@ -192,18 +199,18 @@ export default function App(){
      <input className="input" placeholder={t.name} onChange={F('name')} required/><input className="input" placeholder={t.email} onChange={F('email')} required/><input className="input" placeholder={t.password} onChange={F('password')} required/>
      <select className="input" value={form.role||'waiter'} onChange={F('role')}><option value="waiter">🧑‍🍳 {t.roleWaiter}</option><option value="billing">💳 {t.roleBilling}</option><option value="kitchen">👨‍🍳 {t.roleKitchen}</option></select><button className="btn">+ {t.addStaff}</button></form>
     {staff.map(s=><div key={s.id} className="card mb-2 flex justify-between"><span><b>{s.name}</b> · {s.email} <span className="badge">{roleName(t,s.role)}</span></span>{s.role!=='owner'&&<button className="text-red-600 font-bold" onClick={async()=>{await api(`/staff/${s.id}`,{method:'DELETE'},token);load();}}>{t.remove}</button>}</div>)}
-    <div className="card mt-4"><h3 className="font-bold">{t.subscriptionPlans}</h3><p>{t.free} ₹0 · {t.monthly} ₹999/{t.month} · {t.yearly} ₹7,500/{t.year} — {t.current}: <span className="badge">{t[sub?.plan||restaurant?.plan]||restaurant?.plan}</span>{sub?.expiresAt?' · '+t.validTill+' '+new Date(sub.expiresAt).toLocaleDateString('en-IN')+' ('+sub.daysLeft+' '+t.daysLeft+')':''}</p></div></>}
+    <div className="card mt-4"><h3 className="font-bold">{t.subscriptionPlans}</h3><p>{t.trial} ₹0 · {t.monthly} ₹999/{t.month} · {t.yearly} ₹7,500/{t.year} — {t.current}: <span className="badge">{t[sub?.plan||restaurant?.plan]||restaurant?.plan}</span>{sub?.expiresAt?' · '+t.validTill+' '+new Date(sub.expiresAt).toLocaleDateString('en-IN')+' ('+sub.daysLeft+' '+t.daysLeft+')':''}</p></div></>}
 
    {view==='plan'&&user.role==='owner'&&<><h2 className="page-title">⭐ {t.subscriptionPlans}</h2>
     {sub?.expired&&<p className="toast">🔴 {t.planExpired}</p>}
     <div className="card mb-4"><b>{t.currentPlan}: {t[sub?.plan]||sub?.plan||'—'}</b>
      <p className="text-stone-500">{sub?.expiresAt?t.validTill+' '+new Date(sub.expiresAt).toLocaleString('en-IN')+' · '+sub.daysLeft+' '+t.daysLeft:t.noExpiry}</p></div>
     <div className="grid md:grid-cols-3 gap-3">
-     {[['free','₹0',''],['monthly','₹999','/'+t.month+' · 30 '+t.days],['yearly','₹7,500','/'+t.year+' · 365 '+t.days]].map(([id,price,per]:any)=>
+     {[['trial','₹0',' · 15 '+t.days],['monthly','₹999','/'+t.month+' · 30 '+t.days],['yearly','₹7,500','/'+t.year+' · 365 '+t.days]].map(([id,price,per]:any)=>
       <div key={id} className={`card text-center !p-6 ${sub?.plan===id?'!border-orange-400 ring-2 ring-orange-200':''}`}>
        <h3 className="font-black text-xl">{t[id]}</h3><p className="text-3xl font-black text-orange-600 my-2">{price}<span className="text-sm text-stone-500">{per}</span></p>
        {sub?.plan===id&&!sub?.expired?<span className="badge">✅ {t.current}</span>:
-        id==='free'?<span className="badge">{t.free}</span>:
+        id==='trial'?(sub?.trialEligible?<button className="btn w-full" onClick={startTrial}>{t.startTrial}</button>:<span className="badge">{t.trialUsed}</span>):
         <button className="btn w-full" onClick={()=>payPlan(id)}>{t.payAndActivate}</button>}
       </div>)}
     </div>
@@ -214,7 +221,7 @@ export default function App(){
 
    {view==='admin'&&<><h2 className="page-title">🏢 {t.allHotels}</h2>
     {stats&&<div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">{[[t.restaurants,stats.restaurants],[t.users,stats.users],[t.orders,stats.orders],[t.revenue,inr(stats.revenue)]].map(([k,v]:any)=><div key={k} className="card stat"><p className="text-stone-500">{k}</p><p className="text-2xl font-black text-orange-600">{v}</p></div>)}</div>}
-    <form className="card grid md:grid-cols-3 gap-2 mb-4 !p-5" onSubmit={async e=>{e.preventDefault();try{const d=await api('/admin/restaurants',{method:'POST',body:{restaurantName:form.hotelName,name:form.ownerName,email:form.ownerEmail,password:form.ownerPassword||undefined,phone:form.hotelPhone||'',address:form.hotelAddress||'',plan:form.hotelPlan||'free'}},token);
+    <form className="card grid md:grid-cols-3 gap-2 mb-4 !p-5" onSubmit={async e=>{e.preventDefault();try{const d=await api('/admin/restaurants',{method:'POST',body:{restaurantName:form.hotelName,name:form.ownerName,email:form.ownerEmail,password:form.ownerPassword||undefined,phone:form.hotelPhone||'',address:form.hotelAddress||'',plan:form.hotelPlan||'trial'}},token);
       setMsg(`${t.hotelAdded} ${d.email?.sent?t.emailSent:t.emailQueued}${d.ownerPassword?' · '+t.temporary+' '+t.password+': '+d.ownerPassword:''}`);load();}catch(x:any){setMsg(x.message);}}}>
      <h3 className="font-black text-lg md:col-span-3">🏨 {t.addHotel}</h3>
      <input className="input" placeholder={t.hotelName} onChange={F('hotelName')} required/>
@@ -222,7 +229,7 @@ export default function App(){
      <input className="input" placeholder={t.ownerEmail} type="email" onChange={F('ownerEmail')} required/>
      <input className="input" placeholder={t.ownerPassword} onChange={F('ownerPassword')}/>
      <input className="input" placeholder={t.phone} onChange={F('hotelPhone')}/>
-     <select className="input" value={form.hotelPlan||'free'} onChange={F('hotelPlan')}><option value="free">{t.free}</option><option value="monthly">{t.monthly} ₹999/{t.month}</option><option value="yearly">{t.yearly} ₹7,500/{t.year}</option></select>
+     <select className="input" value={form.hotelPlan||'trial'} onChange={F('hotelPlan')}><option value="trial">{t.trial} ₹0 · 15 {t.days}</option><option value="free">{t.free}</option><option value="monthly">{t.monthly} ₹999/{t.month}</option><option value="yearly">{t.yearly} ₹7,500/{t.year}</option></select>
      <input className="input md:col-span-2" placeholder={t.address} onChange={F('hotelAddress')}/>
      <button className="btn">{t.joinHotel}</button></form>
     {adminList.map(r=><div key={r.id} className="card mb-3"><div className="flex flex-wrap gap-3 items-start justify-between">
@@ -231,7 +238,7 @@ export default function App(){
      <span className="text-sm">👑 {t.owner}: <b>{r.owner?.name||'—'}</b> · {r.owner?.email||'—'}</span><br/>
      <span className="text-sm">⭐ {t[r.plan]||r.plan}{r.planExpiresAt?' · '+t.validTill+' '+new Date(r.planExpiresAt).toLocaleDateString('en-IN')+(new Date(r.planExpiresAt).getTime()<=Date.now()?' 🔴 '+t.expired:''):''}</span><br/>
      <span className="text-sm text-stone-600">{r._count.orders} {t.orders} · {r._count.users} {t.users} · {r._count.items} {t.items} · {r._count.tables} {t.tables} · {t.revenue} {inr(r.revenue||0)}{r.lastOrderAt?' · '+t.lastOrder+' '+new Date(r.lastOrderAt).toLocaleString('en-IN'):''}</span></span>
-     <span className="flex gap-2 flex-wrap"><select className="input !w-auto" value={r.plan} onChange={async e=>{await api(`/admin/restaurants/${r.id}`,{method:'PATCH',body:{plan:e.target.value}},token);load();}}><option value="free">{t.free}</option><option value="monthly">{t.monthly} ₹999/{t.month}</option><option value="yearly">{t.yearly} ₹7,500/{t.year}</option></select>
+     <span className="flex gap-2 flex-wrap"><select className="input !w-auto" value={r.plan} onChange={async e=>{await api(`/admin/restaurants/${r.id}`,{method:'PATCH',body:{plan:e.target.value}},token);load();}}><option value="trial" disabled={!!r.trialUsedAt&&r.plan!=='trial'}>{t.trial} ₹0 · 15 {t.days}</option><option value="free">{t.free}</option><option value="monthly">{t.monthly} ₹999/{t.month}</option><option value="yearly">{t.yearly} ₹7,500/{t.year}</option></select>
      <button className="btn2 !py-1 text-sm" onClick={async()=>{await api(`/admin/restaurants/${r.id}`,{method:'PATCH',body:{subscriptionStatus:r.subscriptionStatus==='active'?'paused':'active'}},token);load();}}>{r.subscriptionStatus==='active'?t.deactivate:t.activate}</button>
      <button className="btn2 !py-1 text-sm" onClick={async()=>setAdminDetail(adminDetail?.id===r.id?null:await api(`/admin/restaurants/${r.id}`,{},token))}>{t.details}</button>
      <button className="btn2 !py-1 text-sm" onClick={async()=>{const pw=prompt(`${t.resetOwnerPassword} (${r.owner?.email})`);if(pw===null)return;const d=await api(`/admin/restaurants/${r.id}/reset-owner-password`,{method:'POST',body:pw?{password:pw}:{}},token);setMsg(`${t.passwordReset} ✓ ${d.ownerEmail}${d.temporaryPassword?' · '+t.temporary+': '+d.temporaryPassword:''}`);}}>🔑 {t.resetOwnerPassword}</button></span></div>
