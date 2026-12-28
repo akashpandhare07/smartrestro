@@ -1,0 +1,31 @@
+{
+  "name": "smartrestro-backend",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch src/index.js",
+    "start": "node src/index.js",
+    "build": "node --check src/index.js && node --check src/db.js && node --check prisma/seed.js",
+    "seed": "node prisma/seed.js",
+    "test": "node --test tests/api.test.js"
+  },
+  "dependencies": {
+    "@prisma/adapter-better-sqlite3": "^7.10.1",
+    "bcryptjs": "^2.4.3",
+    "better-sqlite3": "^12.0.0",
+    "compression": "^1.8.2",
+    "cors": "^2.8.6",
+    "dotenv": "^16.6.1",
+    "express": "^4.22.3",
+    "helmet": "^9.0.0",
+    "jsonwebtoken": "^9.0.3",
+    "nodemailer": "^11.4.1",
+    "pg": "^8.23.1",
+    "qrcode": "^1.5.4",
+    "socket.io": "^4.8.4",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "prisma": "^7.10.1"
+  }
+}
