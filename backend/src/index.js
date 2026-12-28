@@ -74,7 +74,30 @@ function tenant(req, res, next) {
 }
 const STAFF_ROLES=['waiter','billing','kitchen'];
 const withQr = async (req,r,t) => { const base=process.env.CLIENT_URL||`${req.protocol}://${req.get('host')}`; const url=`${base}/?menu=${r.slug}&table=${encodeURIComponent(t.tableNo)}`; return {...t,url,qr:await QRCode.toDataURL(url,{width:512,margin:2})}; };
-async function activeRestaurant(req,res,next){ if(req.user.role==='superadmin') return next(); const r=await store.restaurantById(req.restaurantId); if(r && r.subscriptionStatus!=='active') return res.status(403).json({error:'Restaurant account is deactivated. Contact SmartRestro support.'}); next(); }
+// Subscription plans (amounts in paise, like item prices). Free never
+// expires; paid access lasts exactly the plan's days, then hotel is blocked
+// (owner can still login + open Plan page to renew).
+export const PLANS = {
+  free:    { id:'free',    pricePaise: 0,      days: 0 },
+  monthly: { id:'monthly', pricePaise: 99900,  days: 30 },   // ₹999 / month
+  yearly:  { id:'yearly',  pricePaise: 750000, days: 365 },  // ₹7,500 / year
+};
+const normalizePlan = (plan) => ({ basic:'monthly', pro:'monthly' }[plan] || (PLANS[plan] ? plan : 'free')); // legacy names
+const planExpired = (r) => !!(r && normalizePlan(r.plan) !== 'free' && r.planExpiresAt && new Date(r.planExpiresAt).getTime() <= Date.now());
+const subscriptionInfo = async (r) => {
+  if (!r) return null;
+  const plan = normalizePlan(r.plan);
+  const expiresAt = plan === 'free' ? null : (r.planExpiresAt || null);
+  const daysLeft = expiresAt ? Math.max(0, Math.ceil((new Date(expiresAt).getTime() - Date.now()) / 864e5)) : null;
+  return { plan, startedAt: r.planStartedAt || null, expiresAt, daysLeft, expired: planExpired(r),
+    status: r.subscriptionStatus, plans: Object.values(PLANS),
+    razorpayConfigured: !!(process.env.PLATFORM_RAZORPAY_KEY_ID && process.env.PLATFORM_RAZORPAY_KEY_SECRET),
+    payments: await store.subscriptionPayments(r.id) };
+};
+async function activeRestaurant(req,res,next){ if(req.user.role==='superadmin') return next(); const r=await store.restaurantById(req.restaurantId);
+  if(r && r.subscriptionStatus!=='active') return res.status(403).json({error:'Restaurant account is deactivated. Contact SmartRestro support.',code:'DEACTIVATED'});
+  if(planExpired(r)) return res.status(403).json({error:'Your SmartRestro plan has expired. Please renew your plan to continue.',code:'SUBSCRIPTION_EXPIRED',plan:normalizePlan(r.plan),expiresAt:r.planExpiresAt});
+  next(); }
 const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => { console.error(e); res.status(400).json({ error: e.message || 'Error' }); });
 
 
@@ -162,12 +185,14 @@ async function createHotel(req, { restaurantName, name, email, password, phone =
   const ownerPassword = password || ('Smart@' + crypto.randomBytes(4).toString('hex'));
   if (ownerPassword.length < 6) throw new Error('Password (6+) required');
   if (await store.userByEmail(email)) throw new Error('Email already registered');
-  const restaurant = await store.createRestaurant({ name: restaurantName, slug: slugify(restaurantName), phone, address, plan });
+  const planId = normalizePlan(plan);
+  const restaurant = await store.createRestaurant({ name: restaurantName, slug: slugify(restaurantName), phone, address, plan: planId });
   const user = await store.createUser({ name, email: email.toLowerCase(), passwordHash: await bcrypt.hash(ownerPassword, 10), role: 'owner', restaurantId: restaurant.id });
+  if (planId !== 'free') await store.applySubscription(restaurant.id, { plan: planId, days: PLANS[planId].days, amount: PLANS[planId].pricePaise, method: 'manual', note: 'Assigned by Super Admin at onboarding', recordedBy: req.user?.email || 'superadmin' });
   await store.ensureBasicCategories(restaurant.id);
   for (let i = 1; i <= 5; i++) await store.createTable(restaurant.id, i);
   const emailResult = await sendWelcomeEmail(req, { to: email.toLowerCase(), hotelName: restaurantName, ownerName: name, password: ownerPassword });
-  return { restaurant, user, ownerPassword: password ? undefined : ownerPassword, email: emailResult };
+  return { restaurant: await store.restaurantById(restaurant.id), user, ownerPassword: password ? undefined : ownerPassword, email: emailResult };
 }
 
 app.get('/api/health', (_, res) => res.json({ ok: true, app: 'SmartRestro', database: usingPostgres ? 'postgresql' : 'sqlite', time: new Date().toISOString() }));
@@ -186,8 +211,9 @@ app.post('/api/auth/login', wrap(async (req, res) => {
     return res.status(401).json({ error: 'Wrong email or password' });
   }
   const rest=user.restaurantId?await store.restaurantById(user.restaurantId):null;
-  if(user.role!=='superadmin' && rest && rest.subscriptionStatus!=='active') return res.status(403).json({error:'Restaurant account is deactivated. Contact SmartRestro support.'});
-  res.json({ token: token(user), user: publicUser(user), restaurant: rest });
+  if(user.role!=='superadmin' && rest && rest.subscriptionStatus!=='active') return res.status(403).json({error:'Restaurant account is deactivated. Contact SmartRestro support.',code:'DEACTIVATED'});
+  if(user.role!=='superadmin' && user.role!=='owner' && planExpired(rest)) return res.status(403).json({error:'Your SmartRestro plan has expired. Please ask the hotel owner to renew.',code:'SUBSCRIPTION_EXPIRED'});
+  res.json({ token: token(user), user: publicUser(user), restaurant: rest, subscription: rest ? await subscriptionInfo(rest) : null });
 }));
 
 app.post('/api/auth/forgot-password', wrap(async (req, res) => {
@@ -222,13 +248,14 @@ app.post('/api/auth/reset-password', wrap(async (req, res) => {
 }));
 app.get('/api/auth/me', auth, wrap(async (req, res) => {
   const user = await store.userById(req.user.id);
-  res.json({ user: publicUser(user), restaurant: user.restaurantId ? await store.restaurantById(user.restaurantId) : null });
+  const rest = user.restaurantId ? await store.restaurantById(user.restaurantId) : null;
+  res.json({ user: publicUser(user), restaurant: rest, subscription: rest ? await subscriptionInfo(rest) : null });
 }));
 
 app.get('/api/public/menu/:slug', wrap(async (req, res) => {
   const r = await store.restaurantBySlug(req.params.slug);
   if (!r) return res.status(404).json({ error: 'Restaurant not found' });
-  if (r.subscriptionStatus!=='active') return res.status(403).json({ error: 'Restaurant is currently unavailable' });
+  if (r.subscriptionStatus!=='active' || planExpired(r)) return res.status(403).json({ error: 'Restaurant is currently unavailable', code: planExpired(r) ? 'SUBSCRIPTION_EXPIRED' : 'DEACTIVATED' });
   res.json({ restaurant: { id: r.id, name: r.name, slug: r.slug, address: r.address, phone: r.phone }, categories: await store.categories(r.id), tables: (await store.tables(r.id)).filter(t=>t.active) });
 }));
 app.post('/api/public/orders', wrap(async (req, res) => {
@@ -236,7 +263,7 @@ app.post('/api/public/orders', wrap(async (req, res) => {
   const { slug, tableNo = '1', customerName = 'Guest', customerPhone = '', items = [] } = req.body;
   const r = await store.restaurantBySlug(slug || '');
   if (!r) return res.status(404).json({ error: 'Restaurant not found' });
-  if (r.subscriptionStatus!=='active') return res.status(403).json({ error: 'Restaurant is currently unavailable' });
+  if (r.subscriptionStatus!=='active' || planExpired(r)) return res.status(403).json({ error: 'Restaurant is currently unavailable', code: planExpired(r) ? 'SUBSCRIPTION_EXPIRED' : 'DEACTIVATED' });
   const tbl=await store.tableByNo(r.id,tableNo); if((await store.tables(r.id)).length && (!tbl||!tbl.active)) return res.status(400).json({error:`Table ${tableNo} QR is not active`});
   if (!Array.isArray(items) || !items.length || items.length > 50) throw new Error('Cart is empty or too large');
   const order = await store.createOrder({ restaurantId: r.id, tableNo: String(tableNo).slice(0, 20),
@@ -249,6 +276,38 @@ app.get('/api/public/orders/:id', wrap(async (req, res) => {
   const o = await store.orderById(req.params.id);
   if (!o) return res.status(404).json({ error: 'Order not found' });
   res.json({ id: o.id, status: o.status, tableNo: o.tableNo, invoiceNo: o.invoiceNo, total: o.total, items: o.items, paymentStatus: o.paymentStatus });
+}));
+
+app.get('/api/subscription', auth, roles('owner','superadmin'), tenant, wrap(async (req, res) => {
+  const r = await store.restaurantById(req.restaurantId);
+  if (!r) return res.status(404).json({ error: 'Restaurant not found' });
+  res.json(await subscriptionInfo(r));
+}));
+app.post('/api/subscription/checkout', auth, roles('owner'), tenant, wrap(async (req, res) => {
+  const plan = PLANS[req.body.plan];
+  if (!plan || plan.id === 'free') throw new Error('Choose Monthly (₹999) or Yearly (₹7,500)');
+  const keyId = process.env.PLATFORM_RAZORPAY_KEY_ID, keySecret = process.env.PLATFORM_RAZORPAY_KEY_SECRET;
+  if (!keyId || !keySecret) return res.status(503).json({ error: 'Online plan payment is not set up yet. Please contact SmartRestro to renew manually.', code: 'PLATFORM_RAZORPAY_NOT_CONFIGURED' });
+  const auth64 = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+  const rp = await fetch('https://api.razorpay.com/v1/orders', { method: 'POST', headers: { Authorization: `Basic ${auth64}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ amount: plan.pricePaise, currency: 'INR', receipt: `sub_${req.restaurantId.slice(0,8)}_${Date.now().toString(36)}`, notes: { restaurantId: req.restaurantId, plan: plan.id } }) });
+  const data = await rp.json();
+  if (!rp.ok) throw new Error(data.error?.description || 'Razorpay error');
+  await store.createPendingSubscription(req.restaurantId, { plan: plan.id, days: plan.days, amount: plan.pricePaise, razorpayOrderId: data.id });
+  res.json({ razorpay: { keyId, orderId: data.id, amount: plan.pricePaise, currency: 'INR' }, plan: plan.id, days: plan.days });
+}));
+app.post('/api/subscription/razorpay-verify', auth, roles('owner'), tenant, wrap(async (req, res) => {
+  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+  const keySecret = process.env.PLATFORM_RAZORPAY_KEY_SECRET;
+  if (!keySecret) throw new Error('Online plan payment is not set up yet');
+  // Bound to OUR pending payment for THIS hotel — no replay across hotels.
+  const pay = await store.subscriptionPaymentByRazorpayOrder(razorpay_order_id || '');
+  if (!pay || pay.restaurantId !== req.restaurantId) return res.status(400).json({ error: 'Payment does not match this hotel' });
+  const expected = crypto.createHmac('sha256', keySecret).update(`${razorpay_order_id}|${razorpay_payment_id}`).digest('hex');
+  const a = Buffer.from(expected), b = Buffer.from(String(razorpay_signature || ''));
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.status(400).json({ error: 'Invalid signature' });
+  const out = await store.completeSubscriptionPayment(pay.id, req.restaurantId, razorpay_payment_id);
+  res.json({ paid: true, alreadyPaid: !!out.alreadyPaid, payment: out.payment, subscription: await subscriptionInfo(out.restaurant) });
 }));
 
 app.get('/api/restaurant', auth, tenant, activeRestaurant, wrap(async (req, res) => res.json(await store.restaurantById(req.restaurantId))));
@@ -413,10 +472,30 @@ app.get('/api/analytics', auth, roles('owner', 'superadmin'), tenant, activeRest
 app.get('/api/admin/restaurants', auth, roles('superadmin'), wrap(async (_, res) => res.json(await store.allRestaurants())));
 app.get('/api/admin/restaurants/:id', auth, roles('superadmin'), wrap(async (req,res)=>{ const r=await store.restaurantDetail(req.params.id); if(!r) return res.status(404).json({error:'Restaurant not found'}); res.json(r); }));
 app.patch('/api/admin/restaurants/:id', auth, roles('superadmin'), wrap(async (req, res) => {
-  if(req.body.plan && !['free','basic','pro'].includes(req.body.plan)) throw new Error('Invalid plan');
+  if(req.body.plan && !PLANS[req.body.plan] && !['basic','pro'].includes(req.body.plan)) throw new Error('Invalid plan');
   if(req.body.subscriptionStatus && !['active','paused'].includes(req.body.subscriptionStatus)) throw new Error('Invalid status');
   if(!await store.restaurantById(req.params.id)) return res.status(404).json({error:'Restaurant not found'});
-  const upd=await store.updateRestaurant(req.params.id, { plan: req.body.plan, subscriptionStatus: req.body.subscriptionStatus, name:req.body.name, address:req.body.address, phone:req.body.phone }); res.json(await store.restaurantDetail(upd.id));
+  const upd=await store.updateRestaurant(req.params.id, { subscriptionStatus: req.body.subscriptionStatus, name:req.body.name, address:req.body.address, phone:req.body.phone });
+  if (req.body.plan) { const planId = normalizePlan(req.body.plan);
+    await store.applySubscription(req.params.id, { plan: planId, days: PLANS[planId].days, amount: PLANS[planId].pricePaise, method: 'manual', note: 'Plan assigned by Super Admin', recordedBy: req.user.email }); }
+  res.json(await store.restaurantDetail(upd.id));
+}));
+// Super Admin: assign/extend plan + record a manual payment (cash/UPI/bank).
+app.post('/api/admin/restaurants/:id/subscription', auth, roles('superadmin'), wrap(async (req, res) => {
+  const planId = normalizePlan(req.body.plan || 'monthly');
+  if (!PLANS[req.body.plan] && !['basic','pro'].includes(req.body.plan)) throw new Error('Plan must be free, monthly or yearly');
+  if (!await store.restaurantById(req.params.id)) return res.status(404).json({ error: 'Restaurant not found' });
+  const days = req.body.days != null ? Math.max(0, Math.min(3650, parseInt(req.body.days) || 0)) : PLANS[planId].days;
+  const amount = req.body.amount != null ? Math.max(0, Math.round(Number(req.body.amount) || 0)) : PLANS[planId].pricePaise; // paise
+  const out = await store.applySubscription(req.params.id, { plan: planId, days, amount,
+    method: ['manual','cash','upi','bank'].includes(req.body.method) ? req.body.method : 'manual',
+    note: String(req.body.note || 'Manual payment recorded by Super Admin').slice(0, 200), recordedBy: req.user.email });
+  res.status(201).json({ restaurant: await store.restaurantDetail(req.params.id), payment: out.payment, subscription: await subscriptionInfo(out.restaurant) });
+}));
+app.get('/api/admin/restaurants/:id/subscription', auth, roles('superadmin'), wrap(async (req, res) => {
+  const r = await store.restaurantById(req.params.id);
+  if (!r) return res.status(404).json({ error: 'Restaurant not found' });
+  res.json(await subscriptionInfo(r));
 }));
 app.post('/api/admin/restaurants/:id/reset-owner-password', auth, roles('superadmin'), wrap(async (req,res)=>{
   const detail=await store.restaurantDetail(req.params.id); if(!detail) return res.status(404).json({error:'Restaurant not found'});

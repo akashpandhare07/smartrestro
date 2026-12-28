@@ -63,10 +63,13 @@ CREATE INDEX IF NOT EXISTS idx_items_rest ON items("restaurantId");
 CREATE INDEX IF NOT EXISTS idx_users_rest ON users("restaurantId");
 CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items("orderId");
 CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets("userId","createdAt");
+CREATE TABLE IF NOT EXISTS subscription_payments(id TEXT PRIMARY KEY,"restaurantId" TEXT,plan TEXT,amount INTEGER DEFAULT 0,days INTEGER DEFAULT 0,method TEXT DEFAULT 'manual',status TEXT DEFAULT 'paid',"razorpayOrderId" TEXT,"razorpayPaymentId" TEXT,note TEXT DEFAULT '',"recordedBy" TEXT,"periodStart" TEXT,"periodEnd" TEXT,"createdAt" TEXT,"paidAt" TEXT);
+CREATE INDEX IF NOT EXISTS idx_sub_pay_rest ON subscription_payments("restaurantId","createdAt");
 `;
 for (const stmt of DDL.split(';').map(s => s.trim()).filter(Boolean)) await q(stmt);
 // migrations for older DBs (ignore "already exists")
-for (const m of [`ALTER TABLE orders ADD COLUMN "updatedAt" TEXT`, `ALTER TABLE orders ADD COLUMN "razorpayOrderId" TEXT`]) { try { await q(m); } catch {} }
+for (const m of [`ALTER TABLE orders ADD COLUMN "updatedAt" TEXT`, `ALTER TABLE orders ADD COLUMN "razorpayOrderId" TEXT`,
+  `ALTER TABLE restaurants ADD COLUMN "planStartedAt" TEXT`, `ALTER TABLE restaurants ADD COLUMN "planExpiresAt" TEXT`]) { try { await q(m); } catch {} }
 await q(`UPDATE users SET role='waiter' WHERE role='staff'`);
 
 export const id = () => crypto.randomBytes(12).toString('hex');
@@ -97,12 +100,12 @@ export const store = {
   usingPostgres,
   restaurantBySlug: (slug) => one('SELECT * FROM restaurants WHERE slug=?', [slug]),
   restaurantById: (rid) => one('SELECT * FROM restaurants WHERE id=?', [rid]),
-  createRestaurant: async (d) => { const r = { id: id(), plan: 'free', subscriptionStatus: 'active', address: '', phone: '', ...d, createdAt: now() };
-    await q('INSERT INTO restaurants(id,name,slug,address,phone,plan,"subscriptionStatus","createdAt") VALUES (?,?,?,?,?,?,?,?)',
-      [r.id, r.name, r.slug, r.address, r.phone, r.plan, r.subscriptionStatus, r.createdAt]); return r; },
+  createRestaurant: async (d) => { const r = { id: id(), plan: 'free', subscriptionStatus: 'active', address: '', phone: '', planStartedAt: null, planExpiresAt: null, ...d, createdAt: now() };
+    await q('INSERT INTO restaurants(id,name,slug,address,phone,plan,"subscriptionStatus","planStartedAt","planExpiresAt","createdAt") VALUES (?,?,?,?,?,?,?,?,?,?)',
+      [r.id, r.name, r.slug, r.address, r.phone, r.plan, r.subscriptionStatus, r.planStartedAt, r.planExpiresAt, r.createdAt]); return r; },
   updateRestaurant: async (rid, d) => { const cur = await store.restaurantById(rid); if (!cur) return null;
     const r = { ...cur, ...Object.fromEntries(Object.entries(d).filter(([, v]) => v !== undefined)) };
-    await q('UPDATE restaurants SET name=?,address=?,phone=?,plan=?,"subscriptionStatus"=? WHERE id=?', [r.name, r.address, r.phone, r.plan, r.subscriptionStatus, rid]); return r; },
+    await q('UPDATE restaurants SET name=?,address=?,phone=?,plan=?,"subscriptionStatus"=?,"planStartedAt"=?,"planExpiresAt"=? WHERE id=?', [r.name, r.address, r.phone, r.plan, r.subscriptionStatus, r.planStartedAt ?? null, r.planExpiresAt ?? null, rid]); return r; },
   allRestaurants: async () => {
     const rows = await q(`SELECT r.*,
       (SELECT COUNT(*) FROM orders WHERE "restaurantId"=r.id) AS "orderCount",
@@ -117,6 +120,7 @@ export const store = {
       r.users = (await store.usersByRestaurant(r.id)).map(({ passwordHash, ...u }) => u);
       r.owner = r.users.find(u => u.role === 'owner') || null;
       r._count = { orders: r.orderCount, users: r.userCount, items: r.itemCount, tables: r.tableCount };
+      r.subscriptionPayments = await store.subscriptionPayments(r.id);
     }
     return rows;
   },
@@ -218,6 +222,50 @@ export const store = {
     const r = { ...cur, ...d };
     await q('UPDATE orders SET status=?,"paymentStatus"=?,"paymentMethod"=?,"updatedAt"=? WHERE id=?', [r.status, r.paymentStatus, r.paymentMethod, now(), oid]);
     return orderWithItems(oid); },
+  subscriptionPayments: async (rid) => (await q('SELECT * FROM subscription_payments WHERE "restaurantId"=? ORDER BY "createdAt" DESC LIMIT 50', [rid]))
+    .map(r => num(r, 'amount', 'days')),
+  // Assign/extend a plan + record the payment in ONE transaction. Paid days
+  // stack on top of any remaining validity; Free has no expiry. Existing
+  // hotels/accounts/passwords are never touched (additive columns/table only).
+  applySubscription: async (rid, { plan, days = 0, amount = 0, method = 'manual', status = 'paid', razorpayOrderId = null, razorpayPaymentId = null, note = '', recordedBy = null }) => tx(async (c) => {
+    const r = await one('SELECT * FROM restaurants WHERE id=?', [rid], c);
+    if (!r) return null;
+    const nowMs = Date.now();
+    const curExp = r.planExpiresAt ? new Date(r.planExpiresAt).getTime() : 0;
+    const base = plan !== 'free' && curExp > nowMs ? curExp : nowMs;
+    const periodStart = new Date(base).toISOString();
+    const periodEnd = plan === 'free' ? null : new Date(base + days * 864e5).toISOString();
+    const startedAt = plan === 'free' ? null : (curExp > nowMs && r.planStartedAt ? r.planStartedAt : periodStart);
+    await q('UPDATE restaurants SET plan=?,"planStartedAt"=?,"planExpiresAt"=? WHERE id=?', [plan, startedAt, periodEnd, rid], c);
+    const pay = { id: id(), restaurantId: rid, plan, amount, days, method, status, razorpayOrderId, razorpayPaymentId, note, recordedBy, periodStart, periodEnd, createdAt: now(), paidAt: status === 'paid' ? now() : null };
+    await q('INSERT INTO subscription_payments(id,"restaurantId",plan,amount,days,method,status,"razorpayOrderId","razorpayPaymentId",note,"recordedBy","periodStart","periodEnd","createdAt","paidAt") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      [pay.id, rid, plan, amount, days, method, status, razorpayOrderId, razorpayPaymentId, note, recordedBy, periodStart, periodEnd, pay.createdAt, pay.paidAt], c);
+    return { restaurant: await one('SELECT * FROM restaurants WHERE id=?', [rid], c), payment: pay };
+  }),
+  createPendingSubscription: async (rid, { plan, days, amount, razorpayOrderId }) => {
+    const pay = { id: id(), restaurantId: rid, plan, amount, days, method: 'razorpay', status: 'pending', razorpayOrderId, createdAt: now() };
+    await q('INSERT INTO subscription_payments(id,"restaurantId",plan,amount,days,method,status,"razorpayOrderId","createdAt") VALUES (?,?,?,?,?,?,?,?,?)',
+      [pay.id, rid, plan, amount, days, 'razorpay', 'pending', razorpayOrderId, pay.createdAt]);
+    return pay;
+  },
+  subscriptionPaymentByRazorpayOrder: (rpId) => one('SELECT * FROM subscription_payments WHERE "razorpayOrderId"=?', [rpId]),
+  // Verify-then-extend: only a pending payment bound to this hotel can extend it.
+  completeSubscriptionPayment: async (payId, rid, razorpayPaymentId) => tx(async (c) => {
+    const pay = await one('SELECT * FROM subscription_payments WHERE id=? AND "restaurantId"=?', [payId, rid], c);
+    if (!pay) return null;
+    if (pay.status === 'paid') return { alreadyPaid: true, payment: num(pay, 'amount', 'days'), restaurant: await one('SELECT * FROM restaurants WHERE id=?', [rid], c) };
+    const r = await one('SELECT * FROM restaurants WHERE id=?', [rid], c);
+    const nowMs = Date.now();
+    const curExp = r.planExpiresAt ? new Date(r.planExpiresAt).getTime() : 0;
+    const base = curExp > nowMs ? curExp : nowMs;
+    const periodStart = new Date(base).toISOString();
+    const periodEnd = new Date(base + Number(pay.days) * 864e5).toISOString();
+    const startedAt = curExp > nowMs && r.planStartedAt ? r.planStartedAt : periodStart;
+    await q('UPDATE restaurants SET plan=?,"planStartedAt"=?,"planExpiresAt"=? WHERE id=?', [pay.plan, startedAt, periodEnd, rid], c);
+    await q('UPDATE subscription_payments SET status=?,method=?,"razorpayPaymentId"=?,"periodStart"=?,"periodEnd"=?,"paidAt"=? WHERE id=?',
+      ['paid', 'razorpay', razorpayPaymentId, periodStart, periodEnd, now(), payId], c);
+    return { payment: { ...num(pay, 'amount', 'days'), status: 'paid', razorpayPaymentId, periodStart, periodEnd }, restaurant: await one('SELECT * FROM restaurants WHERE id=?', [rid], c) };
+  }),
   stats: async () => ({
     restaurants: Number((await one('SELECT COUNT(*) c FROM restaurants')).c),
     users: Number((await one('SELECT COUNT(*) c FROM users')).c),
@@ -255,6 +303,7 @@ export const store = {
     data.items = await q(`SELECT * FROM items${where}`, p);
     data.tables = await q(`SELECT * FROM tables${where}`, p);
     data.orders = await q(`SELECT * FROM orders${where} ORDER BY "createdAt"`, p);
+    data.subscriptionPayments = await q(`SELECT * FROM subscription_payments${where} ORDER BY "createdAt"`, p);
     data.orderItems = rid
       ? await q('SELECT oi.* FROM order_items oi JOIN orders o ON o.id=oi."orderId" WHERE o."restaurantId"=?', [rid])
       : await q('SELECT * FROM order_items');
