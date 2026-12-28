@@ -19,6 +19,9 @@ model Restaurant {
   orders Order[]
   tables Table[]
   subscriptionPayments SubscriptionPayment[]
+  bills Bill[]
+  orderPayments OrderPayment[]
+  orderStatusHistory OrderStatusHistory[]
 }
 model User {
   id String @id @default(cuid())
@@ -72,12 +75,73 @@ model Order {
   status String @default("Pending") // Pending Accepted Preparing Ready Completed Cancelled
   subtotal Int @default(0)
   total Int @default(0)
-  paymentStatus String @default("unpaid") // unpaid paid
-  paymentMethod String @default("cash") // cash online
+  paymentStatus String @default("unpaid") // unpaid partially_paid paid
+  paymentMethod String @default("cash") // cash upi card online bank
+  amountPaid Int @default(0) // paise; balance = total - amountPaid
+  billStatus String @default("not_requested") // not_requested requested paid
+  billRequestedAt DateTime?
+  idempotencyKey String? // client requestId; unique per restaurant
+  razorpayOrderId String?
+  razorpayAmount Int?
   invoiceNo String @unique
   createdAt DateTime @default(now())
   updatedAt DateTime?
   items OrderItem[]
+  bill Bill?
+  payments OrderPayment[]
+  statusHistory OrderStatusHistory[]
+  @@unique([restaurantId, idempotencyKey])
+  @@index([restaurantId, status, createdAt])
+  @@index([restaurantId, tableNo, createdAt])
+}
+model Bill {
+  id String @id @default(cuid())
+  restaurantId String
+  restaurant Restaurant @relation(fields:[restaurantId], references:[id], onDelete:Cascade)
+  orderId String @unique
+  order Order @relation(fields:[orderId], references:[id], onDelete:Cascade)
+  invoiceNo String
+  total Int @default(0) // paise, backend-calculated
+  amountPaid Int @default(0)
+  status String @default("unpaid") // requested unpaid partially_paid paid
+  requestedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime?
+  payments OrderPayment[]
+  @@index([restaurantId, status, createdAt])
+}
+model OrderPayment {
+  id String @id @default(cuid())
+  restaurantId String
+  restaurant Restaurant @relation(fields:[restaurantId], references:[id], onDelete:Cascade)
+  orderId String
+  order Order @relation(fields:[orderId], references:[id], onDelete:Cascade)
+  billId String?
+  bill Bill? @relation(fields:[billId], references:[id])
+  amount Int // paise
+  method String @default("cash") // cash upi card online bank
+  status String @default("paid")
+  transactionId String? @unique // e.g. Razorpay payment id — never counted twice
+  idempotencyKey String?
+  recordedBy String?
+  createdAt DateTime @default(now())
+  @@unique([restaurantId, idempotencyKey])
+  @@index([orderId, createdAt])
+  @@index([restaurantId, createdAt])
+}
+model OrderStatusHistory {
+  id String @id @default(cuid())
+  restaurantId String
+  restaurant Restaurant @relation(fields:[restaurantId], references:[id], onDelete:Cascade)
+  orderId String
+  order Order @relation(fields:[orderId], references:[id], onDelete:Cascade)
+  fromStatus String?
+  toStatus String
+  event String @default("status") // created status bill_requested partial_payment payment_completed items_added item_removed
+  changedBy String?
+  createdAt DateTime @default(now())
+  @@index([orderId, createdAt])
+  @@index([restaurantId, createdAt])
 }
 model OrderItem {
   id String @id @default(cuid())
@@ -98,6 +162,7 @@ model Table {
   active Boolean @default(true)
   createdAt DateTime @default(now())
   @@unique([restaurantId, tableNo])
+  @@index([restaurantId])
 }
 
 model EmailOutbox {
