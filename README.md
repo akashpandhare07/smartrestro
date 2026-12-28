@@ -1,0 +1,84 @@
+# SmartRestro 🍽️
+Multi-tenant SaaS restaurant management for small/medium restaurants, cafes & hotels in India.
+QR digital menu, customer ordering, live kitchen display, simple billing (no extra charges), cash/online payment, analytics, staff & super-admin.
+
+## Stack
+- Frontend: React + TypeScript + Tailwind CSS (Vite), PWA manifest + service worker, IndexedDB menu cache
+- Backend: Node.js + Express + Socket.IO (real-time order updates)
+- Database: Prisma schema for PostgreSQL (`backend/prisma/schema.postgresql.prisma`); production runs on PostgreSQL (`DATABASE_URL`, Render Postgres in `render.yaml`); local dev falls back to a durable SQLite file (WAL + synchronous=FULL) with identical models — see Database below
+- Payments: Razorpay (env keys) with cash + online payment
+- Languages: full English / full Devanagari Hindi / full Devanagari Marathi toggle (no Roman Hindi/Marathi), ₹ INR, responsive mobile/tablet/desktop
+
+## Roles
+- **Super Admin (SaaS owner)** — all registered hotels with owner/contact/stats, activate/deactivate, plan change, reset owner password
+- **Restaurant Owner** — everything: menu, categories, staff add/remove, orders, kitchen status, billing, analytics, table QRs
+- **Waiter** — take orders + check order status only
+- **Billing Counter** — billing + orders view / payment only
+- **Kitchen** — kitchen display + status updates
+- **Customer** — scan QR → menu → order → live status (no login)
+
+## Run locally
+```bash
+cd backend && cp .env.example .env && npm install && npm run seed
+cd ../frontend && npm install
+cd .. && npm install && npm run dev
+```
+Frontend http://localhost:5173 · API http://localhost:4000/api/health
+
+## Super Admin (only seeded account — no demo data)
+| Role | Email | Password |
+|---|---|---|
+| Super Admin (Akash) | akashpandhare8530@gmail.com | set only via `SUPERADMIN_PASSWORD` env — never commit it |
+
+There is **no demo hotel and no public self-registration**. Super Admin joins each new
+hotel from **Super Admin → Add New Hotel** (hotel name, owner name/email/password, phone,
+address, plan). The owner then receives an email with the SmartRestro project link and
+login credentials (Brevo SMTP via `SMTP_*` env; **Forgot password** on the login screen emails a 6-digit OTP to any user — superadmin, owner, waiter, billing, kitchen — hashed at rest, 10-minute expiry, 5 verify attempts, 3 requests/hour; if SMTP is not configured the email is
+safely queued in the `email_outbox` table and visible at `GET /api/admin/email-outbox`).
+Any old demo hotel/accounts from earlier installs are automatically purged on startup.
+
+## Table QR & categories
+Owner → **Table QR**: add multiple tables, change table number, activate/deactivate, delete, download QR (each QR opens menu with its table number). New restaurants auto-get basic categories: Starters, Main Course, Breads & Roti, Rice & Biryani, Chinese, South Indian, Pizza & Fast Food, Thali & Combos, Desserts, Beverages — owner adds menu items into them. Simple billing only, no extra tax charges. Extra items are added from a one-below-another list on the order. Owner/Billing can send the bill to the customer's WhatsApp (`wa.me` link with itemised bill; customer number is taken from the order or asked).
+
+## Tests & build
+```bash
+npm test        # backend API tests: auth/roles, order+bill+pay, tenant isolation, analytics
+npm run build   # frontend production build + backend syntax check
+```
+
+## Deploy (Render free)
+`render.yaml` included: one free web service, backend serves built frontend.
+Free tier notes: the web service sleeps when idle (first request ~50s). Render **free PostgreSQL expires after 30 days** — upgrade the database plan or export backups before then so hotel financial data is never lost. Use the in-app **Download Backup** (owner = own hotel, superadmin = everything) regularly.
+
+## Database — strong persistence, no data loss
+- **Production: PostgreSQL** when `DATABASE_URL` is set (`render.yaml` provisions a free
+  Render Postgres and injects `connectionString`). Data survives restarts/redeploys.
+- **Local fallback: SQLite** file with WAL journaling + `synchronous=FULL` (fsync per commit).
+- Orders, extra-item additions and deletions run in **transactions**; totals are always
+  recomputed from order items inside the same transaction.
+- **Tenant isolation:** every hotel row carries `restaurantId`; every query is scoped by it,
+  so one hotel can never see or modify another hotel's orders/menu/staff.
+- **Backup/export:** `GET /api/backup` (owner, own hotel) and `GET /api/admin/backup`
+  (superadmin, all hotels) download full JSON (password hashes excluded).
+- Prisma schemas: `backend/prisma/schema.prisma` (SQLite) and
+  `backend/prisma/schema.postgresql.prisma` (PostgreSQL) mirror the runtime models.
+
+## Razorpay
+Set `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` in backend `.env` / host env.
+With keys: real Razorpay order + checkout + signature verification.
+Without keys: online payment is marked paid in demo mode, cash always works.
+
+## API (main)
+`POST /api/auth/login`, `POST /api/admin/restaurants` (superadmin joins hotel + welcome email), `GET /api/public/menu/:slug`, `POST /api/public/orders`,
+`GET/POST/PUT/DELETE /api/items`, `/api/categories`, `/api/staff`,
+`GET /api/orders`, `POST /api/orders/:id/items` (extra items later), `DELETE /api/orders/:id/items/:itemId`, `DELETE /api/orders/:id`, `PATCH /api/orders/:id/status`, `GET /api/backup`, `GET /api/orders/:id/bill`,
+`POST /api/orders/:id/pay`, `POST /api/orders` (waiter/owner take order), `GET /api/analytics`,
+`GET/POST/PUT/DELETE /api/tables` (table QRs), `GET /api/restaurant/qr?table=N`,
+`GET/PATCH /api/admin/restaurants`, `GET /api/admin/restaurants/:id`,
+`POST /api/admin/restaurants/:id/reset-owner-password`, `GET /api/admin/stats`
+Auth: JWT Bearer. Tenant isolation: non-superadmin users only access their own restaurant.
+
+## Security notes
+- Secrets (`SUPERADMIN_PASSWORD`, `JWT_SECRET`, SMTP/Razorpay keys) come from host env only — never commit them. Production refuses to start without `JWT_SECRET`; the superadmin is created only when `SUPERADMIN_PASSWORD` env is set, and existing accounts/passwords/hotels are never changed by deploys (additive DB migrations only).
+- Socket.IO staff rooms require a valid login token for that restaurant; customers only get a minimal status for their own order id.
+- Login brute-force limit, OTP hashing/expiry/attempt limits, tenant isolation on every query, Razorpay signature bound to the exact order + restaurant, welcome/OTP emails never store plain passwords/codes in the outbox.
