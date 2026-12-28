@@ -3,7 +3,7 @@ import { io } from 'socket.io-client';
 import { T, catName, statusName, roleName } from './i18n';
 const inr=(p:number)=>'₹'+(p/100).toLocaleString('en-IN',{maximumFractionDigits:0});
 const newRequestId=()=> (crypto as any).randomUUID ? crypto.randomUUID() : 'req-'+Date.now().toString(36)+Math.random().toString(36).slice(2,10);
-const waPhone=(raw:any)=>{let d=String(raw||'').replace(/\D/g,'');if(d.length===12&&d.startsWith('91'))d=d.slice(2);if(d.length===11&&d.startsWith('0'))d=d.slice(1);return d.length===10?'91'+d:'';};
+const waPhone=(raw:any)=>{let d=String(raw||'').replace(/\D/g,'');if(d.startsWith('0091'))d=d.slice(4);if(d.length===12&&d.startsWith('91'))d=d.slice(2);if(d.length===11&&d.startsWith('0'))d=d.slice(1);return /^[6-9]\d{9}$/.test(d)?'91'+d:'';};
 async function api(path:string,opts:any={},token?:string){const r=await fetch('/api'+path,{method:opts.method||'GET',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:opts.body?JSON.stringify(opts.body):undefined});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||'Request failed');return d;}
 function idbSet(k:string,v:any){try{const q=indexedDB.open('smartrestro',1);q.onupgradeneeded=()=>q.result.createObjectStore('kv');q.onsuccess=()=>{q.result.transaction('kv','readwrite').objectStore('kv').put(v,k);};}catch{}}
 const LangBar=({lang,setLang,light}:any)=>(<span className="inline-flex gap-1">{[['en','EN'],['hi','हिंदी'],['mr','मराठी']].map(([l,label])=><button key={l} onClick={()=>{setLang(l);localStorage.setItem('lang',l);}} className={`px-2.5 py-1 rounded-full text-xs font-bold transition ${lang===l?'bg-gradient-to-r from-orange-600 to-amber-500 text-white shadow':light?'bg-white/15 text-white':'bg-orange-100 text-orange-800'}`}>{label}</button>)}</span>);
@@ -16,7 +16,7 @@ export default function App(){
  const [stats,setStats]=useState<any>(null),[staff,setStaff]=useState<any[]>([]),[adminList,setAdminList]=useState<any[]>([]),[tables,setTables]=useState<any[]>([]);
  const [cart,setCart]=useState<any>({}),[extraFor,setExtraFor]=useState<string|null>(null),[extraCart,setExtraCart]=useState<any>({});
  const [adminDetail,setAdminDetail]=useState<any>(null),[msg,setMsg]=useState(''),[form,setForm]=useState<any>({}),[sub,setSub]=useState<any>(null);
- const [forgot,setForgot]=useState(0);const [placing,setPlacing]=useState(false),[payBusy,setPayBusy]=useState(''),[payAmt,setPayAmt]=useState<any>({});
+ const [forgot,setForgot]=useState(0);const [waFor,setWaFor]=useState<string|null>(null),[waNum,setWaNum]=useState<any>({});const [placing,setPlacing]=useState(false),[payBusy,setPayBusy]=useState(''),[payAmt,setPayAmt]=useState<any>({});
  const orderKeyRef=useRef({sig:'',key:''});
  const orderRequestId=(sig:string)=>{if(orderKeyRef.current.sig!==sig)orderKeyRef.current={sig,key:newRequestId()};return orderKeyRef.current.key;}; // 0=login, 1=enter email, 2=enter OTP + new password
  const F=(k:string)=>(e:any)=>setForm((f:any)=>({...f,[k]:e.target.type==='checkbox'?e.target.checked:e.target.value}));
@@ -87,15 +87,20 @@ export default function App(){
      <button type="button" aria-label="+" className="btn !px-0 !py-0 w-11 h-11 shrink-0 text-xl leading-none" onClick={()=>setC((x:any)=>({...x,[i.id]:(x[i.id]||0)+1}))}>+</button>
    </div>)}
    </div>);};
- const sendWhatsAppBill=(o:any)=>{
-   let phone=waPhone(o.customerPhone);
-   if(!phone){const entered=prompt(t.enterCustomerPhone,o.customerPhone||'');if(entered===null)return;phone=waPhone(entered);}
-   if(!phone){setMsg(t.invalidPhone);return;}
-   const lines=[`🧾 *${restaurant?.name||'SmartRestro'}*`,`${t.billTitle}: ${o.invoiceNo}`,`🪑 ${t.table} ${o.tableNo} · ${o.customerName||''}`,'----------------',
-     ...o.items.map((i:any)=>`${i.qty} × ${i.name} = ${inr(i.price*i.qty)}`),'----------------',
-     `*${t.total}: ${inr(o.total)}*`,`${o.paymentStatus==='paid'?t.paid:t.pending}${o.paymentMethod?' · '+o.paymentMethod:''}`,'',t.thankYou];
-   window.open(`https://wa.me/${phone}?text=${encodeURIComponent(lines.join('\n'))}`,'_blank','noopener');
- };
+ // WhatsApp bill: a real <a href> link, NOT prompt()+window.open().
+ // prompt() breaks the user-gesture chain, so iOS Safari/PWA popup-blocks
+ // window.open() and nothing happens ("bill yet nahi"). A native anchor
+ // click is never popup-blocked and iOS opens the WhatsApp app directly.
+ const billText=(o:any)=>[`🧾 *${restaurant?.name||'SmartRestro'}*`,`${t.billTitle}: ${o.invoiceNo||''}`,`🪑 ${t.table} ${o.tableNo} · ${o.customerName||''}`,'----------------',
+   ...(o.items||[]).map((i:any)=>`${i.qty} × ${i.name} = ${inr(i.price*i.qty)}`),'----------------',
+   `*${t.total}: ${inr(o.total)}*`,
+   ...(o.amountPaid>0&&o.paymentStatus!=='paid'?[`${t.amountPaid}: ${inr(o.amountPaid)}`,`${t.balanceDue}: ${inr(o.balanceDue??Math.max(0,o.total-o.amountPaid))}`]:[]),
+   `${o.paymentStatus==='paid'?t.paid:t.pending}${o.paymentMethod?' · '+o.paymentMethod:''}`,'',t.thankYou].join('\n');
+ const waBillUrl=(o:any,phone:string)=>`https://wa.me/${phone}?text=${encodeURIComponent(billText(o))}`;
+ const saveWaPhone=(o:any,phone:string)=>{ // remember number on the order for next time
+   if(waPhone(o.customerPhone)===phone)return;
+   api(`/orders/${o.id}/customer-phone`,{method:'PATCH',body:{customerPhone:phone.slice(2)}},token).then(()=>load()).catch(()=>{});};
+ const copyBill=async(o:any)=>{try{await navigator.clipboard.writeText(billText(o));setMsg(t.billCopied+' ✓');}catch{setMsg(t.copyFailed);}};
  return(<div className="min-h-screen md:flex">
   <aside className="sidebar">
    <h1 className="text-2xl font-black text-orange-400">🍽️ SmartRestro</h1><p className="text-stone-300 text-sm">{restaurant?.name||t.platformAdmin}</p>
@@ -138,9 +143,21 @@ export default function App(){
       <button className="btn !py-1 !px-2 text-sm" disabled={payBusy===o.id||!(Number(payAmt[o.id])>0)} onClick={async()=>{setPayBusy(o.id);try{await api(`/orders/${o.id}/payments`,{method:'POST',body:{amountPaise:Math.round(Number(payAmt[o.id])*100),method:'cash',requestId:newRequestId()}},token);setPayAmt((x:any)=>({...x,[o.id]:''}));setMsg(t.paid+' ✓');load();}catch(e:any){setMsg(e.message);}finally{setPayBusy('');}}}>{t.splitPayment}</button></span>}
       {(user.role==='owner'||user.role==='billing')&&o.paymentStatus!=='paid'&&<><button className="btn !py-1 !px-2 text-sm" onClick={()=>pay(o,'cash')}>{t.cashPaid}</button><button className="btn !py-1 !px-2 text-sm !bg-stone-900" onClick={()=>pay(o,'online')}>{t.payOnline}</button></>}
       {(user.role==='owner'||user.role==='billing')&&<button className="btn2 !py-1 !px-2 text-sm" onClick={()=>window.print()}>🖨 {t.receipt}</button>}
-      {(user.role==='owner'||user.role==='billing')&&<button type="button" className="btn !py-1 !px-2 text-sm !bg-green-600" onClick={()=>sendWhatsAppBill(o)}>💬 {t.whatsappBill}</button>}
+      {(user.role==='owner'||user.role==='billing')&&(()=>{const saved=waPhone(o.customerPhone);const entered=waPhone(waNum[o.id]);
+        if(saved&&waFor!==o.id)return <span className="inline-flex gap-1 items-center"><a className="btn !py-1 !px-2 text-sm !bg-green-600" href={waBillUrl(o,saved)} target="_blank" rel="noopener noreferrer" title={t.whatsappHint}>💬 {t.whatsappBill}</a>
+          <button type="button" className="btn2 !py-1 !px-2 text-sm" title={t.changeNumber} onClick={()=>{setWaNum((x:any)=>({...x,[o.id]:o.customerPhone||''}));setWaFor(o.id);}}>✏️</button></span>;
+        return <button type="button" className="btn !py-1 !px-2 text-sm !bg-green-600" onClick={()=>{setWaNum((x:any)=>({...x,[o.id]:x[o.id]??o.customerPhone??''}));setWaFor(waFor===o.id?null:o.id);}}>💬 {t.whatsappBill}</button>;})()}
       {(user.role==='owner'||user.role==='billing')&&<button className="btn2 !py-1 !px-2 text-sm !bg-red-50 !text-red-700" onClick={async()=>{if(confirm(t.confirmDeleteOrder)){await api(`/orders/${o.id}`,{method:'DELETE'},token);setMsg(t.orderDeleted);load();}}}>🗑 {t.deleteOrder}</button>}
      </div>
+     {waFor===o.id&&(user.role==='owner'||user.role==='billing')&&<div className="mt-3 border-t border-green-100 pt-3">
+       <label className="text-sm font-bold">{t.customerPhone}</label>
+       <div className="flex gap-2 mt-1 flex-wrap"><input className="input !w-52" inputMode="tel" autoComplete="tel" placeholder="98XXXXXXXX" value={waNum[o.id]||''}
+         onChange={e=>setWaNum((x:any)=>({...x,[o.id]:e.target.value}))}/>
+       {waPhone(waNum[o.id])
+         ?<a className="btn !bg-green-600" href={waBillUrl(o,waPhone(waNum[o.id]))} target="_blank" rel="noopener noreferrer" onClick={()=>{saveWaPhone(o,waPhone(waNum[o.id]));setWaFor(null);}}>💬 {t.whatsappBill}</a>
+         :<button type="button" className="btn !bg-green-600 opacity-50" onClick={()=>setMsg(t.invalidPhone)}>💬 {t.whatsappBill}</button>}
+       <button type="button" className="btn2" onClick={()=>copyBill(o)}>📋 {t.copyBill}</button></div>
+       <p className="text-xs text-stone-500 mt-2">ℹ️ {t.whatsappHint}</p></div>}
      {extraFor===o.id&&<div className="mt-3 border-t border-orange-100 pt-3"><b className="text-base">{t.extraFor} {t.table} {o.tableNo}</b>
        <div className="mt-2">{cartPicker(extraCart,setExtraCart,true)}</div>
        {(()=>{const sel=Object.entries(extraCart).filter(([,q]:any)=>q>0);const qty=sel.reduce((a:number,[,q]:any)=>a+q,0);
