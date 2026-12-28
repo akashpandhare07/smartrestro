@@ -8,9 +8,10 @@ model Restaurant {
   slug String @unique
   address String @default("")
   phone String @default("")
-  plan String @default("free") // free | monthly (₹999/30d) | yearly (₹7500/365d)
+  plan String @default("free") // free | trial (15-day free trial) | monthly (₹999/30d) | yearly (₹7500/365d)
   planStartedAt DateTime?
-  planExpiresAt DateTime? // null on free; paid access ends here
+  planExpiresAt DateTime? // null on free; trial/paid access ends here
+  trialUsedAt DateTime? // set once when the 15-day free trial starts; never cleared
   subscriptionStatus String @default("active")
   createdAt DateTime @default(now())
   users User[]
@@ -180,11 +181,11 @@ model SubscriptionPayment {
   id String @id @default(cuid())
   restaurantId String
   restaurant Restaurant @relation(fields:[restaurantId], references:[id], onDelete:Cascade)
-  plan String // free | monthly | yearly
+  plan String // free | trial | monthly | yearly
   amount Int @default(0) // paise
   days Int @default(0)
-  method String @default("manual") // manual | cash | upi | bank | razorpay
-  status String @default("paid") // pending | paid
+  method String @default("manual") // manual | cash | upi | bank | razorpay | trial
+  status String @default("paid") // pending | paid | trial
   razorpayOrderId String?
   razorpayPaymentId String?
   note String @default("")
@@ -194,4 +195,23 @@ model SubscriptionPayment {
   createdAt DateTime @default(now())
   paidAt DateTime?
   @@index([restaurantId, createdAt])
+}
+
+model BackupRun {
+  id String @id @default(cuid())
+  kind String // weekly-owner | weekly-superadmin | manual-owner | manual-superadmin
+  restaurantId String @default("") // "" = superadmin full backup
+  toEmail String
+  slotKey String // scheduled date (IST) or manual-<timestamp>
+  status String @default("queued") // queued | sent | failed
+  bytes Int @default(0)
+  counts String @default("{}") // JSON row counts
+  error String @default("")
+  attempts Int @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime?
+  sentAt DateTime?
+  @@unique([kind, restaurantId, slotKey])
+  @@index([createdAt])
+  @@map("backup_runs")
 }
