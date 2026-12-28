@@ -317,6 +317,13 @@ export const store = {
     await q('DELETE FROM orders WHERE id=? AND "restaurantId"=?', [oid, rid], c);
     return { deleted: true, id: oid };
   }),
+  // Save the customer's WhatsApp number on the order (existing column,
+  // additive only) so the WhatsApp bill button works in one tap next time.
+  setCustomerPhone: async (oid, rid, phone) => {
+    if (!(await one('SELECT id FROM orders WHERE id=? AND "restaurantId"=?', [oid, rid]))) return null;
+    await q('UPDATE orders SET "customerPhone"=?,"updatedAt"=? WHERE id=? AND "restaurantId"=?', [phone, now(), oid, rid]);
+    return orderWithItems(oid);
+  },
   setRazorpayOrderId: (oid, rid, rpId, amount = null) => q('UPDATE orders SET "razorpayOrderId"=?,"razorpayAmount"=? WHERE id=? AND "restaurantId"=?', [rpId, amount, oid, rid]),
   orderById: (oid) => orderWithItems(oid),
   orderForRestaurant: async (oid, rid) => (await one('SELECT id FROM orders WHERE id=? AND "restaurantId"=?', [oid, rid])) ? orderWithItems(oid) : null,

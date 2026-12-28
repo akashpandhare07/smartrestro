@@ -415,11 +415,22 @@ app.patch('/api/orders/:id/status', auth, roles('owner','kitchen','superadmin'),
   emit(req.restaurantId, 'order:status', order);
   res.json(order);
 }));
+// Save customer WhatsApp number (validated Indian mobile, stored as 10 digits)
+app.patch('/api/orders/:id/customer-phone', auth, roles('owner','waiter','billing','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  let d = String(req.body.customerPhone || '').replace(/\D/g, '');
+  if (d.startsWith('0091')) d = d.slice(4);
+  if (d.length === 12 && d.startsWith('91')) d = d.slice(2);
+  if (d.length === 11 && d.startsWith('0')) d = d.slice(1);
+  if (!/^[6-9]\d{9}$/.test(d)) return res.status(400).json({ error: 'Enter a valid 10-digit WhatsApp number' });
+  const order = await store.setCustomerPhone(req.params.id, req.restaurantId, d);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  res.json(order);
+}));
 app.get('/api/orders/:id/bill', auth, roles('owner','billing','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
   const o = await store.orderForRestaurant(req.params.id, req.restaurantId);
   if (!o) return res.status(404).json({ error: 'Order not found' });
   const r = await store.restaurantById(req.restaurantId);
-  res.json({ id: o.id, invoiceNo: o.invoiceNo, restaurant: r.name, tableNo: o.tableNo, customerName: o.customerName, items: o.items, subtotal: o.subtotal, total: o.total,
+  res.json({ id: o.id, invoiceNo: o.invoiceNo, restaurant: r.name, tableNo: o.tableNo, customerName: o.customerName, customerPhone: o.customerPhone || '', items: o.items, subtotal: o.subtotal, total: o.total,
     amountPaid: o.amountPaid, balanceDue: o.balanceDue, billStatus: o.billStatus, billRequestedAt: o.billRequestedAt, bill: o.bill,
     payments: o.payments, paymentStatus: o.paymentStatus, paymentMethod: o.paymentMethod, createdAt: o.createdAt });
 }));
