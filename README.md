@@ -57,6 +57,23 @@ Free tier notes: the web service sleeps when idle (first request ~50s). Render *
 - **Local fallback: SQLite** file with WAL journaling + `synchronous=FULL` (fsync per commit).
 - Orders, extra-item additions and deletions run in **transactions**; totals are always
   recomputed from order items inside the same transaction.
+- **Concurrency / simultaneous orders:** every order submission carries a client
+  `requestId` (idempotency key) with a DB **unique index per hotel** — double-taps,
+  slow-network retries and simultaneous duplicate submissions return the original
+  order instead of creating duplicates. Prices/totals are always calculated on the
+  backend from the menu. Status changes are forward-only, row-locked
+  (`FOR UPDATE` on PostgreSQL) and recorded in `order_status_history`.
+  Customers/staff can **request the bill** (`bill_requested`); billing supports
+  **partial/split payments** in `order_payments` (unique idempotency key +
+  transaction id, overpayment rejected, already-paid orders cannot be paid or
+  deleted again). Socket.IO events (`new_order`, `order_accepted`,
+  `order_preparing`, `order_ready`, `bill_requested`, `partial_payment`,
+  `payment_completed`, plus the original `order:new`/`order:status`) are emitted
+  only **after** the DB transaction commits — the database is the source of truth,
+  so a reconnecting client re-reads the latest state. All migrations are additive
+  (new columns/tables/indexes only); existing hotels, accounts and passwords are
+  never touched. For many server instances later, add Redis adapter for Socket.IO
+  + a transactional outbox (not needed for a single instance).
 - **Tenant isolation:** every hotel row carries `restaurantId`; every query is scoped by it,
   so one hotel can never see or modify another hotel's orders/menu/staff.
 - **Backup/export:** `GET /api/backup` (owner, own hotel) and `GET /api/admin/backup`
@@ -77,7 +94,7 @@ Without keys: online payment is marked paid in demo mode, cash always works.
 `POST /api/auth/login`, `POST /api/admin/restaurants` (superadmin joins hotel + welcome email), `GET /api/public/menu/:slug`, `POST /api/public/orders`,
 `GET/POST/PUT/DELETE /api/items`, `/api/categories`, `/api/staff`,
 `GET /api/orders`, `POST /api/orders/:id/items` (extra items later), `DELETE /api/orders/:id/items/:itemId`, `DELETE /api/orders/:id`, `PATCH /api/orders/:id/status`, `GET /api/backup`, `GET /api/orders/:id/bill`,
-`POST /api/orders/:id/pay`, `POST /api/orders` (waiter/owner take order), `GET /api/analytics`,
+`POST /api/orders/:id/pay` (full/partial, double-pay safe), `POST /api/orders/:id/payments` (split payment, amount in paise), `POST /api/orders/:id/request-bill`, `POST /api/public/orders/:id/request-bill`, `POST /api/orders` (waiter/owner take order, `requestId` idempotency), `GET /api/analytics`,
 `GET/POST/PUT/DELETE /api/tables` (table QRs), `GET /api/restaurant/qr?table=N`,
 `GET/PATCH /api/admin/restaurants`, `GET /api/admin/restaurants/:id`,
 `POST /api/admin/restaurants/:id/reset-owner-password`, `GET /api/admin/stats`,
