@@ -65,11 +65,37 @@ CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items("orderId");
 CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets("userId","createdAt");
 CREATE TABLE IF NOT EXISTS subscription_payments(id TEXT PRIMARY KEY,"restaurantId" TEXT,plan TEXT,amount INTEGER DEFAULT 0,days INTEGER DEFAULT 0,method TEXT DEFAULT 'manual',status TEXT DEFAULT 'paid',"razorpayOrderId" TEXT,"razorpayPaymentId" TEXT,note TEXT DEFAULT '',"recordedBy" TEXT,"periodStart" TEXT,"periodEnd" TEXT,"createdAt" TEXT,"paidAt" TEXT);
 CREATE INDEX IF NOT EXISTS idx_sub_pay_rest ON subscription_payments("restaurantId","createdAt");
+CREATE TABLE IF NOT EXISTS order_status_history(id TEXT PRIMARY KEY,"restaurantId" TEXT,"orderId" TEXT,"fromStatus" TEXT,"toStatus" TEXT,event TEXT DEFAULT 'status',"changedBy" TEXT,"createdAt" TEXT);
+CREATE TABLE IF NOT EXISTS bills(id TEXT PRIMARY KEY,"restaurantId" TEXT,"orderId" TEXT UNIQUE,"invoiceNo" TEXT,total INTEGER DEFAULT 0,"amountPaid" INTEGER DEFAULT 0,status TEXT DEFAULT 'unpaid',"requestedAt" TEXT,"createdAt" TEXT,"updatedAt" TEXT);
+CREATE TABLE IF NOT EXISTS order_payments(id TEXT PRIMARY KEY,"restaurantId" TEXT,"orderId" TEXT,"billId" TEXT,amount INTEGER,method TEXT DEFAULT 'cash',status TEXT DEFAULT 'paid',"transactionId" TEXT,"idempotencyKey" TEXT,"recordedBy" TEXT,"createdAt" TEXT);
 `;
 for (const stmt of DDL.split(';').map(s => s.trim()).filter(Boolean)) await q(stmt);
 // migrations for older DBs (ignore "already exists")
 for (const m of [`ALTER TABLE orders ADD COLUMN "updatedAt" TEXT`, `ALTER TABLE orders ADD COLUMN "razorpayOrderId" TEXT`,
-  `ALTER TABLE restaurants ADD COLUMN "planStartedAt" TEXT`, `ALTER TABLE restaurants ADD COLUMN "planExpiresAt" TEXT`]) { try { await q(m); } catch {} }
+  `ALTER TABLE restaurants ADD COLUMN "planStartedAt" TEXT`, `ALTER TABLE restaurants ADD COLUMN "planExpiresAt" TEXT`,
+  // concurrency (additive only — existing hotels/accounts/passwords untouched)
+  `ALTER TABLE orders ADD COLUMN "idempotencyKey" TEXT`,
+  `ALTER TABLE orders ADD COLUMN "billStatus" TEXT DEFAULT 'not_requested'`,
+  `ALTER TABLE orders ADD COLUMN "billRequestedAt" TEXT`,
+  `ALTER TABLE orders ADD COLUMN "amountPaid" INTEGER DEFAULT 0`,
+  `ALTER TABLE orders ADD COLUMN "razorpayAmount" INTEGER`]) { try { await q(m); } catch {} }
+// Unique idempotency: one order per (hotel, requestId) and one payment per
+// (hotel, idempotencyKey) / transaction id — enforced by the DB itself, so
+// simultaneous duplicate submissions cannot create duplicate rows.
+for (const ix of [
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_orders_idempotency ON orders("restaurantId","idempotencyKey") WHERE "idempotencyKey" IS NOT NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_payments_idempotency ON order_payments("restaurantId","idempotencyKey") WHERE "idempotencyKey" IS NOT NULL`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_payments_txn ON order_payments("transactionId") WHERE "transactionId" IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_rest_status ON orders("restaurantId",status,"createdAt")`,
+  `CREATE INDEX IF NOT EXISTS idx_orders_rest_table ON orders("restaurantId","tableNo","createdAt")`,
+  `CREATE INDEX IF NOT EXISTS idx_categories_rest ON categories("restaurantId")`,
+  `CREATE INDEX IF NOT EXISTS idx_order_items_menu ON order_items("menuItemId")`,
+  `CREATE INDEX IF NOT EXISTS idx_history_order ON order_status_history("orderId","createdAt")`,
+  `CREATE INDEX IF NOT EXISTS idx_history_rest ON order_status_history("restaurantId","createdAt")`,
+  `CREATE INDEX IF NOT EXISTS idx_bills_rest_status ON bills("restaurantId",status,"createdAt")`,
+  `CREATE INDEX IF NOT EXISTS idx_payments_order ON order_payments("orderId","createdAt")`,
+  `CREATE INDEX IF NOT EXISTS idx_payments_rest ON order_payments("restaurantId","createdAt")`,
+]) { try { await q(ix); } catch (e) { console.error('index', e.message); } }
 await q(`UPDATE users SET role='waiter' WHERE role='staff'`);
 
 export const id = () => crypto.randomBytes(12).toString('hex');
@@ -79,21 +105,56 @@ const num = (r, ...ks) => { if (r) ks.forEach(k => { if (r[k] != null) r[k] = Nu
 
 export const BASIC_CATEGORIES = ['Starters','Main Course','Breads & Roti','Rice & Biryani','Chinese','South Indian','Pizza & Fast Food','Thali & Combos','Desserts','Beverages'];
 
+const LOCK = usingPostgres ? ' FOR UPDATE' : ''; // row lock inside PG tx (SQLite tx is BEGIN IMMEDIATE)
 async function orderWithItems(oid, client = null) {
   const o = await one('SELECT * FROM orders WHERE id=?', [oid], client);
   if (!o) return null;
-  num(o, 'subtotal', 'total');
+  num(o, 'subtotal', 'total', 'amountPaid', 'razorpayAmount');
+  o.amountPaid = o.amountPaid || 0;
+  o.balanceDue = Math.max(0, o.total - o.amountPaid);
+  o.billStatus = o.billStatus || 'not_requested';
   o.items = (await q('SELECT * FROM order_items WHERE "orderId"=?', [oid], client)).map(i => num(i, 'price', 'qty'));
+  o.payments = (await q('SELECT * FROM order_payments WHERE "orderId"=? ORDER BY "createdAt"', [oid], client)).map(i => num(i, 'amount'));
+  o.statusHistory = await q('SELECT * FROM order_status_history WHERE "orderId"=? ORDER BY "createdAt"', [oid], client);
+  const bill = await one('SELECT * FROM bills WHERE "orderId"=?', [oid], client);
+  o.bill = bill ? num(bill, 'total', 'amountPaid') : null;
   return o;
 }
+async function recordHistory(c, o, fromStatus, toStatus, changedBy = null, event = 'status') {
+  await q('INSERT INTO order_status_history(id,"restaurantId","orderId","fromStatus","toStatus",event,"changedBy","createdAt") VALUES (?,?,?,?,?,?,?,?)',
+    [id(), o.restaurantId, o.id, fromStatus, toStatus, event, changedBy, now()], c);
+}
+// Keep the bills row in sync with the order inside the caller's transaction.
+async function syncBill(c, o) {
+  const paid = Number(o.amountPaid || 0), total = Number(o.total);
+  const status = paid >= total && total > 0 ? 'paid' : paid > 0 ? 'partially_paid'
+    : (o.billStatus === 'requested' ? 'requested' : 'unpaid');
+  const existing = await one('SELECT * FROM bills WHERE "orderId"=?', [o.id], c);
+  if (!existing && o.billStatus !== 'requested' && paid === 0) return null;
+  if (existing) {
+    await q('UPDATE bills SET total=?,"amountPaid"=?,status=?,"requestedAt"=COALESCE("requestedAt",?),"updatedAt"=? WHERE id=?',
+      [total, paid, status, o.billRequestedAt || null, now(), existing.id], c);
+    return { ...existing, total, amountPaid: paid, status };
+  }
+  const bill = { id: id(), restaurantId: o.restaurantId, orderId: o.id, invoiceNo: o.invoiceNo, total, amountPaid: paid, status, requestedAt: o.billRequestedAt || null, createdAt: now(), updatedAt: now() };
+  await q('INSERT INTO bills(id,"restaurantId","orderId","invoiceNo",total,"amountPaid",status,"requestedAt","createdAt","updatedAt") VALUES (?,?,?,?,?,?,?,?,?,?)',
+    [bill.id, bill.restaurantId, bill.orderId, bill.invoiceNo, total, paid, status, bill.requestedAt, bill.createdAt, bill.updatedAt], c);
+  return bill;
+}
+const paymentStatusFor = (total, paid) => paid >= total && total > 0 ? 'paid' : paid > 0 ? 'partially_paid' : 'unpaid';
 const linesFrom = async (rid, items, client = null) => {
-  const lines = [];
+  // Prices/names always come from the DB menu (never client-submitted), and
+  // duplicate cart lines for the same dish merge into one line.
+  const byId = new Map();
   for (const i of items) {
     const m = boolItem(await one('SELECT * FROM items WHERE id=?', [i.menuItemId], client));
     if (!m || m.restaurantId !== rid || !m.available) throw new Error('Some items unavailable');
-    lines.push({ menuItemId: m.id, name: m.name, price: Number(m.price), qty: Math.min(99, Math.max(1, parseInt(i.qty) || 1)) });
+    const qty = Math.min(99, Math.max(1, parseInt(i.qty) || 1));
+    const cur = byId.get(m.id);
+    if (cur) cur.qty = Math.min(99, cur.qty + qty);
+    else byId.set(m.id, { menuItemId: m.id, name: m.name, price: Number(m.price), qty });
   }
-  return lines;
+  return [...byId.values()];
 };
 
 export const store = {
@@ -168,56 +229,171 @@ export const store = {
       [r.name, r.description, r.price, r.imageUrl, r.veg ? 1 : 0, r.available ? 1 : 0, r.categoryId, iid, rid]); return boolItem(r); },
   deleteItem: (iid, rid) => q('DELETE FROM items WHERE id=? AND "restaurantId"=?', [iid, rid]),
 
-  createOrder: async (d, rawItems) => tx(async (c) => {
-    const lines = Array.isArray(rawItems) && rawItems[0]?.name ? rawItems : await linesFrom(d.restaurantId, rawItems, c);
-    const subtotal = lines.reduce((s, l) => s + l.price * l.qty, 0);
-    const o = { id: id(), status: 'Pending', paymentStatus: 'unpaid', paymentMethod: 'cash', customerPhone: '', ...d, subtotal, total: subtotal, createdAt: d.createdAt || now() };
-    await q('INSERT INTO orders(id,"restaurantId","tableNo","customerName","customerPhone",status,subtotal,total,"paymentStatus","paymentMethod","invoiceNo","createdAt","updatedAt") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-      [o.id, o.restaurantId, String(o.tableNo), o.customerName, o.customerPhone, o.status, o.subtotal, o.total, o.paymentStatus, o.paymentMethod, o.invoiceNo, o.createdAt, now()], c);
-    for (const l of lines) await q('INSERT INTO order_items(id,"orderId","menuItemId",name,price,qty) VALUES (?,?,?,?,?,?)', [id(), o.id, l.menuItemId, l.name, l.price, l.qty], c);
-    return orderWithItems(o.id, c);
-  }),
-  // Add extra items to an existing (unpaid, not completed/cancelled) order.
-  addOrderItems: async (oid, rid, rawItems) => tx(async (c) => {
-    const o = await one('SELECT * FROM orders WHERE id=? AND "restaurantId"=?', [oid, rid], c);
+  // Idempotent order creation: same (hotel, requestId/idempotencyKey) always
+  // returns the original order — double-taps / slow-network retries and
+  // simultaneous duplicate submissions create exactly one order. The unique
+  // index is the final guard under true concurrency (PostgreSQL).
+  createOrder: async (d, rawItems) => {
+    const key = d.idempotencyKey || d.requestId || null;
+    const findExisting = async () => key
+      ? orderWithItems((await one('SELECT id FROM orders WHERE "restaurantId"=? AND "idempotencyKey"=?', [d.restaurantId, key]))?.id) : null;
+    try {
+      return await tx(async (c) => {
+        if (key) {
+          const ex = await one('SELECT id FROM orders WHERE "restaurantId"=? AND "idempotencyKey"=?', [d.restaurantId, key], c);
+          if (ex) return { ...(await orderWithItems(ex.id, c)), duplicate: true };
+        }
+        const lines = Array.isArray(rawItems) && rawItems[0]?.name ? rawItems : await linesFrom(d.restaurantId, rawItems, c);
+        const subtotal = lines.reduce((s, l) => s + l.price * l.qty, 0); // backend total only
+        const o = { id: id(), status: 'Pending', paymentStatus: 'unpaid', paymentMethod: 'cash', customerPhone: '', ...d, subtotal, total: subtotal, createdAt: d.createdAt || now() };
+        await q('INSERT INTO orders(id,"restaurantId","tableNo","customerName","customerPhone",status,subtotal,total,"paymentStatus","paymentMethod","invoiceNo","createdAt","updatedAt","idempotencyKey","billStatus","amountPaid") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)',
+          [o.id, o.restaurantId, String(o.tableNo), o.customerName, o.customerPhone, o.status, o.subtotal, o.total, o.paymentStatus, o.paymentMethod, o.invoiceNo, o.createdAt, now(), key, 'not_requested'], c);
+        for (const l of lines) await q('INSERT INTO order_items(id,"orderId","menuItemId",name,price,qty) VALUES (?,?,?,?,?,?)', [id(), o.id, l.menuItemId, l.name, l.price, l.qty], c);
+        await recordHistory(c, o, null, 'Pending', d.createdBy || null, 'created');
+        return orderWithItems(o.id, c);
+      });
+    } catch (e) {
+      // Lost a concurrent insert race on the unique idempotency index:
+      // the winner's order is the answer, not an error.
+      if (key && /unique|duplicate/i.test(e.message || '')) {
+        const ex = await findExisting();
+        if (ex) return { ...ex, duplicate: true };
+      }
+      throw e;
+    }
+  },
+  // Add extra items to an existing (not fully paid/completed/cancelled) order.
+  addOrderItems: async (oid, rid, rawItems, changedBy = null) => tx(async (c) => {
+    const o = await one(`SELECT * FROM orders WHERE id=? AND "restaurantId"=?${LOCK}`, [oid, rid], c);
     if (!o) return null;
     if (o.paymentStatus === 'paid') throw new Error('Order already paid — start a new order for extra items');
     if (['Completed', 'Cancelled'].includes(o.status)) throw new Error(`Order is ${o.status} — extra items cannot be added`);
     const lines = await linesFrom(rid, rawItems, c);
     for (const l of lines) {
       const ex = await one('SELECT * FROM order_items WHERE "orderId"=? AND "menuItemId"=?', [oid, l.menuItemId], c);
-      if (ex) await q('UPDATE order_items SET qty=qty+? WHERE id=?', [l.qty, ex.id], c);
+      if (ex) await q('UPDATE order_items SET qty=CASE WHEN qty+?>99 THEN 99 ELSE qty+? END WHERE id=?', [l.qty, l.qty, ex.id], c);
       else await q('INSERT INTO order_items(id,"orderId","menuItemId",name,price,qty) VALUES (?,?,?,?,?,?)', [id(), oid, l.menuItemId, l.name, l.price, l.qty], c);
     }
     const items = await q('SELECT * FROM order_items WHERE "orderId"=?', [oid], c);
     const total = items.reduce((s, i) => s + Number(i.price) * Number(i.qty), 0);
-    await q('UPDATE orders SET subtotal=?,total=?,"updatedAt"=? WHERE id=?', [total, total, now(), oid], c);
+    const paid = Number(o.amountPaid || 0);
+    await q('UPDATE orders SET subtotal=?,total=?,"paymentStatus"=?,"updatedAt"=? WHERE id=?', [total, total, paymentStatusFor(total, paid), now(), oid], c);
+    await syncBill(c, { ...o, total, amountPaid: paid });
+    await recordHistory(c, o, o.status, o.status, changedBy, 'items_added');
     return orderWithItems(oid, c);
   }),
-  // Delete one item line from an order (unpaid only); empty order is removed.
-  deleteOrderItem: async (oid, rid, itemLineId) => tx(async (c) => {
-    const o = await one('SELECT * FROM orders WHERE id=? AND "restaurantId"=?', [oid, rid], c);
+  // Delete one item line from an order; empty unpaid order is removed.
+  // Never lets the total drop below what was already paid.
+  deleteOrderItem: async (oid, rid, itemLineId, changedBy = null) => tx(async (c) => {
+    const o = await one(`SELECT * FROM orders WHERE id=? AND "restaurantId"=?${LOCK}`, [oid, rid], c);
     if (!o) return null;
     if (o.paymentStatus === 'paid') throw new Error('Order already paid — items cannot be deleted');
-    await q('DELETE FROM order_items WHERE id=? AND "orderId"=?', [itemLineId, oid], c);
+    const line = await one('SELECT * FROM order_items WHERE id=? AND "orderId"=?', [itemLineId, oid], c);
+    if (!line) return orderWithItems(oid, c);
     const items = await q('SELECT * FROM order_items WHERE "orderId"=?', [oid], c);
-    if (!items.length) { await q('DELETE FROM orders WHERE id=?', [oid], c); return { deleted: true, id: oid }; }
-    const total = items.reduce((s, i) => s + Number(i.price) * Number(i.qty), 0);
-    await q('UPDATE orders SET subtotal=?,total=?,"updatedAt"=? WHERE id=?', [total, total, now(), oid], c);
+    const total = items.filter(i => i.id !== itemLineId).reduce((s, i) => s + Number(i.price) * Number(i.qty), 0);
+    const paid = Number(o.amountPaid || 0);
+    if (total < paid) throw new Error('Cannot remove — customer has already paid more than the new total');
+    await q('DELETE FROM order_items WHERE id=? AND "orderId"=?', [itemLineId, oid], c);
+    if (!items.filter(i => i.id !== itemLineId).length) {
+      await q('DELETE FROM bills WHERE "orderId"=?', [oid], c);
+      await q('DELETE FROM order_status_history WHERE "orderId"=?', [oid], c);
+      await q('DELETE FROM orders WHERE id=?', [oid], c);
+      return { deleted: true, id: oid };
+    }
+    await q('UPDATE orders SET subtotal=?,total=?,"paymentStatus"=?,"updatedAt"=? WHERE id=?', [total, total, paymentStatusFor(total, paid), now(), oid], c);
+    await syncBill(c, { ...o, total, amountPaid: paid });
+    await recordHistory(c, o, o.status, o.status, changedBy, 'item_removed');
     return orderWithItems(oid, c);
   }),
   deleteOrder: async (oid, rid) => tx(async (c) => {
-    const o = await one('SELECT * FROM orders WHERE id=? AND "restaurantId"=?', [oid, rid], c);
+    const o = await one(`SELECT * FROM orders WHERE id=? AND "restaurantId"=?${LOCK}`, [oid, rid], c);
     if (!o) return null;
+    if (Number(o.amountPaid || 0) > 0 || o.paymentStatus === 'paid')
+      throw new Error('Order has payments recorded — it cannot be deleted (financial record)');
     await q('DELETE FROM order_items WHERE "orderId"=?', [oid], c);
+    await q('DELETE FROM bills WHERE "orderId"=?', [oid], c);
+    await q('DELETE FROM order_status_history WHERE "orderId"=?', [oid], c);
     await q('DELETE FROM orders WHERE id=? AND "restaurantId"=?', [oid, rid], c);
     return { deleted: true, id: oid };
   }),
-  setRazorpayOrderId: (oid, rid, rpId) => q('UPDATE orders SET "razorpayOrderId"=? WHERE id=? AND "restaurantId"=?', [rpId, oid, rid]),
+  setRazorpayOrderId: (oid, rid, rpId, amount = null) => q('UPDATE orders SET "razorpayOrderId"=?,"razorpayAmount"=? WHERE id=? AND "restaurantId"=?', [rpId, amount, oid, rid]),
   orderById: (oid) => orderWithItems(oid),
   orderForRestaurant: async (oid, rid) => (await one('SELECT id FROM orders WHERE id=? AND "restaurantId"=?', [oid, rid])) ? orderWithItems(oid) : null,
   orders: async (rid) => { const rows = await q('SELECT id FROM orders WHERE "restaurantId"=? ORDER BY "createdAt" DESC LIMIT 200', [rid]);
     return Promise.all(rows.map(r => orderWithItems(r.id))); },
+  // Status change + history in one transaction, row-locked. Forward-only
+  // (Pending→Accepted→Preparing→Ready→Completed, Cancelled from open states);
+  // repeating the same status is an idempotent no-op.
+  updateOrderStatus: async (oid, rid, status, changedBy = null) => tx(async (c) => {
+    const o = await one(`SELECT * FROM orders WHERE id=? AND "restaurantId"=?${LOCK}`, [oid, rid], c);
+    if (!o) return null;
+    if (o.status === status) return orderWithItems(oid, c);
+    const FLOW = ['Pending', 'Accepted', 'Preparing', 'Ready', 'Completed'];
+    const ok = status === 'Cancelled' ? o.status !== 'Completed' && o.status !== 'Cancelled'
+      : FLOW.indexOf(status) > FLOW.indexOf(o.status) && o.status !== 'Cancelled';
+    if (!ok) throw new Error(`Order cannot move from ${o.status} to ${status}`);
+    await q('UPDATE orders SET status=?,"updatedAt"=? WHERE id=?', [status, now(), oid], c);
+    await recordHistory(c, o, o.status, status, changedBy, 'status');
+    return orderWithItems(oid, c);
+  }),
+  // Customer/staff asks for the bill. Idempotent; creates the bills row and
+  // flags the order so billing sees it instantly (socket emitted by route
+  // only after this transaction commits).
+  requestBill: async (oid, rid, changedBy = null) => tx(async (c) => {
+    const o = await one(`SELECT * FROM orders WHERE id=? AND "restaurantId"=?${LOCK}`, [oid, rid], c);
+    if (!o) return null;
+    if (o.paymentStatus === 'paid') return { ...(await orderWithItems(oid, c)), alreadyPaid: true };
+    if (o.billStatus === 'requested') return { ...(await orderWithItems(oid, c)), duplicate: true };
+    const requestedAt = now();
+    await q('UPDATE orders SET "billStatus"=?,"billRequestedAt"=?,"updatedAt"=? WHERE id=?', ['requested', requestedAt, now(), oid], c);
+    await syncBill(c, { ...o, billStatus: 'requested', billRequestedAt: requestedAt });
+    await recordHistory(c, o, o.status, o.status, changedBy, 'bill_requested');
+    return orderWithItems(oid, c);
+  }),
+  // Record a (partial/split/full) payment. Row-locked transaction + unique
+  // idempotencyKey/transactionId => the same payment can never be counted
+  // twice, and simultaneous payments cannot overpay the bill.
+  recordPayment: async (oid, rid, { amount, method = 'cash', transactionId = null, idempotencyKey = null, recordedBy = null }) => {
+    try {
+      return await tx(async (c) => {
+        const o = await one(`SELECT * FROM orders WHERE id=? AND "restaurantId"=?${LOCK}`, [oid, rid], c);
+        if (!o) return null;
+        const dup = idempotencyKey
+          ? await one('SELECT * FROM order_payments WHERE "restaurantId"=? AND "idempotencyKey"=?', [rid, idempotencyKey], c)
+          : transactionId ? await one('SELECT * FROM order_payments WHERE "transactionId"=?', [transactionId], c) : null;
+        if (dup) {
+          if (dup.orderId !== oid) throw new Error('This payment reference was already used for another order');
+          return { order: await orderWithItems(oid, c), payment: num(dup, 'amount'), duplicate: true };
+        }
+        const total = Number(o.total), paidBefore = Number(o.amountPaid || 0);
+        const balance = total - paidBefore;
+        if (balance <= 0) return { order: await orderWithItems(oid, c), alreadyPaid: true };
+        const amt = amount == null ? balance : Math.round(Number(amount));
+        if (!(amt > 0)) throw new Error('Payment amount must be more than ₹0');
+        if (amt > balance) throw new Error(`Amount is more than the balance due (₹${(balance / 100).toLocaleString('en-IN')})`);
+        const paid = paidBefore + amt;
+        const status = paymentStatusFor(total, paid);
+        const bill = await syncBill(c, { ...o, amountPaid: paid, billStatus: o.billStatus === 'requested' ? 'requested' : o.billStatus });
+        const pay = { id: id(), restaurantId: rid, orderId: oid, billId: bill?.id || null, amount: amt, method, status: 'paid', transactionId, idempotencyKey, recordedBy, createdAt: now() };
+        await q('INSERT INTO order_payments(id,"restaurantId","orderId","billId",amount,method,status,"transactionId","idempotencyKey","recordedBy","createdAt") VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+          [pay.id, rid, oid, pay.billId, amt, method, 'paid', transactionId, idempotencyKey, recordedBy, pay.createdAt], c);
+        await q('UPDATE orders SET "amountPaid"=?,"paymentStatus"=?,"paymentMethod"=?,"billStatus"=?,"updatedAt"=? WHERE id=?',
+          [paid, status, method, status === 'paid' ? 'paid' : (o.billStatus || 'not_requested'), now(), oid], c);
+        await syncBill(c, { ...o, amountPaid: paid, billStatus: status === 'paid' ? 'paid' : o.billStatus });
+        await recordHistory(c, o, o.status, o.status, recordedBy, status === 'paid' ? 'payment_completed' : 'partial_payment');
+        return { order: await orderWithItems(oid, c), payment: pay };
+      });
+    } catch (e) {
+      if (/unique|duplicate/i.test(e.message || '') && (idempotencyKey || transactionId)) {
+        const dup = idempotencyKey
+          ? await one('SELECT * FROM order_payments WHERE "restaurantId"=? AND "idempotencyKey"=?', [rid, idempotencyKey])
+          : await one('SELECT * FROM order_payments WHERE "transactionId"=?', [transactionId]);
+        if (dup && dup.orderId === oid) return { order: await orderWithItems(oid), payment: num(dup, 'amount'), duplicate: true };
+      }
+      throw e;
+    }
+  },
   updateOrder: async (oid, d) => { const cur = await one('SELECT * FROM orders WHERE id=?', [oid]); if (!cur) return null;
     const r = { ...cur, ...d };
     await q('UPDATE orders SET status=?,"paymentStatus"=?,"paymentMethod"=?,"updatedAt"=? WHERE id=?', [r.status, r.paymentStatus, r.paymentMethod, now(), oid]);
@@ -304,6 +480,9 @@ export const store = {
     data.tables = await q(`SELECT * FROM tables${where}`, p);
     data.orders = await q(`SELECT * FROM orders${where} ORDER BY "createdAt"`, p);
     data.subscriptionPayments = await q(`SELECT * FROM subscription_payments${where} ORDER BY "createdAt"`, p);
+    data.bills = await q(`SELECT * FROM bills${where} ORDER BY "createdAt"`, p);
+    data.orderPayments = await q(`SELECT * FROM order_payments${where} ORDER BY "createdAt"`, p);
+    data.orderStatusHistory = await q(`SELECT * FROM order_status_history${where} ORDER BY "createdAt"`, p);
     data.orderItems = rid
       ? await q('SELECT oi.* FROM order_items oi JOIN orders o ON o.id=oi."orderId" WHERE o."restaurantId"=?', [rid])
       : await q('SELECT * FROM order_items');
@@ -317,7 +496,8 @@ export async function seedSuperAdmin() {
   await tx(async (c) => {
     const demo = await one("SELECT id FROM restaurants WHERE slug='demo-restro'", [], c);
     if (demo) {
-      await q('DELETE FROM order_items WHERE "orderId" IN (SELECT id FROM orders WHERE "restaurantId"=?)', [demo.id], c);
+      for (const t of ['order_items','bills','order_payments','order_status_history'])
+        await q(`DELETE FROM ${t} WHERE "orderId" IN (SELECT id FROM orders WHERE "restaurantId"=?)`, [demo.id], c);
       for (const t of ['orders', 'items', 'categories', 'tables', 'users']) await q(`DELETE FROM ${t} WHERE "restaurantId"=?`, [demo.id], c);
       await q('DELETE FROM restaurants WHERE id=?', [demo.id], c);
     }

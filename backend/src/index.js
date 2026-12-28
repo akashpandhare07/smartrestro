@@ -49,11 +49,25 @@ io.on('connection', (s) => {
   // minimal status payload is ever sent here.
   s.on('joinOrder', (oid) => { if (typeof oid === 'string' && /^[a-f0-9]{24}$/.test(oid)) s.join(`order:${oid}`); });
 });
+// Routes call emit() ONLY after the store transaction has committed, so
+// PostgreSQL/SQLite stays the source of truth and Socket.IO is just the
+// instant notification. Spec event names are emitted alongside the
+// original names the frontend already listens to.
+const EVENT_ALIASES = { 'order:new': 'new_order', 'order:status': 'order_status',
+  'bill:requested': 'bill_requested', 'payment:completed': 'payment_completed', 'payment:partial': 'partial_payment' };
 const emit = (rid, event, data) => {
-  io.to(`restaurant:${rid}`).emit(event, data);
-  if (data?.id) io.to(`order:${data.id}`).emit(event,
-    { id: data.id, status: data.status, tableNo: data.tableNo, invoiceNo: data.invoiceNo, total: data.total, deleted: !!data.deleted });
+  const names = [event, EVENT_ALIASES[event]].filter(Boolean);
+  if (event === 'order:status' && data?.status)
+    names.push({ Accepted: 'order_accepted', Preparing: 'order_preparing', Ready: 'order_ready', Completed: 'order_completed' }[data.status]);
+  for (const name of names.filter(Boolean)) {
+    io.to(`restaurant:${rid}`).emit(name, data);
+    if (data?.id) io.to(`order:${data.id}`).emit(name,
+      { id: data.id, status: data.status, tableNo: data.tableNo, invoiceNo: data.invoiceNo, total: data.total,
+        amountPaid: data.amountPaid, balanceDue: data.balanceDue, billStatus: data.billStatus,
+        paymentStatus: data.paymentStatus, deleted: !!data.deleted });
+  }
 };
+const cleanKey = (v) => { const k = String(v || '').trim().slice(0, 128); return /^[A-Za-z0-9._:-]+$/.test(k) ? k : null; };
 const slugify = (s) => s.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '-' + crypto.randomBytes(2).toString('hex');
 const publicUser = (u) => ({ id: u.id, email: u.email, name: u.name, role: u.role, restaurantId: u.restaurantId });
 const token = (u) => jwt.sign(publicUser(u), SECRET, { expiresIn: '7d', algorithm: 'HS256' });
@@ -261,6 +275,7 @@ app.get('/api/public/menu/:slug', wrap(async (req, res) => {
 app.post('/api/public/orders', wrap(async (req, res) => {
   if (ipRateLimited(req, 'public-order', 60, 60 * 60 * 1000)) return res.status(429).json({ error: 'Too many orders. Please ask the staff.' });
   const { slug, tableNo = '1', customerName = 'Guest', customerPhone = '', items = [] } = req.body;
+  const idempotencyKey = cleanKey(req.body.requestId || req.body.idempotencyKey || req.headers['idempotency-key']);
   const r = await store.restaurantBySlug(slug || '');
   if (!r) return res.status(404).json({ error: 'Restaurant not found' });
   if (r.subscriptionStatus!=='active' || planExpired(r)) return res.status(403).json({ error: 'Restaurant is currently unavailable', code: planExpired(r) ? 'SUBSCRIPTION_EXPIRED' : 'DEACTIVATED' });
@@ -268,14 +283,27 @@ app.post('/api/public/orders', wrap(async (req, res) => {
   if (!Array.isArray(items) || !items.length || items.length > 50) throw new Error('Cart is empty or too large');
   const order = await store.createOrder({ restaurantId: r.id, tableNo: String(tableNo).slice(0, 20),
     customerName: String(customerName).slice(0, 80), customerPhone: String(customerPhone).slice(0, 20),
-    invoiceNo: 'SR' + Date.now().toString(36).toUpperCase() }, items);
-  emit(r.id, 'order:new', order);
-  res.status(201).json({ ...order, customerPhone: undefined });
+    idempotencyKey, createdBy: 'customer',
+    invoiceNo: 'SR' + Date.now().toString(36).toUpperCase() + crypto.randomBytes(2).toString('hex').toUpperCase() }, items);
+  if (!order.duplicate) emit(r.id, 'order:new', order); // after DB commit
+  res.status(order.duplicate ? 200 : 201).json({ ...order, customerPhone: undefined });
 }));
 app.get('/api/public/orders/:id', wrap(async (req, res) => {
   const o = await store.orderById(req.params.id);
   if (!o) return res.status(404).json({ error: 'Order not found' });
-  res.json({ id: o.id, status: o.status, tableNo: o.tableNo, invoiceNo: o.invoiceNo, total: o.total, items: o.items, paymentStatus: o.paymentStatus });
+  res.json({ id: o.id, status: o.status, tableNo: o.tableNo, invoiceNo: o.invoiceNo, total: o.total, items: o.items,
+    paymentStatus: o.paymentStatus, amountPaid: o.amountPaid, balanceDue: o.balanceDue, billStatus: o.billStatus, statusHistory: o.statusHistory });
+}));
+// Customer requests the bill from their QR order screen (idempotent).
+app.post('/api/public/orders/:id/request-bill', wrap(async (req, res) => {
+  const existing = await store.orderById(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'Order not found' });
+  const r = await store.restaurantById(existing.restaurantId);
+  if (!r || r.subscriptionStatus !== 'active' || planExpired(r)) return res.status(403).json({ error: 'Restaurant is currently unavailable' });
+  const order = await store.requestBill(req.params.id, existing.restaurantId, 'customer');
+  if (!order.duplicate && !order.alreadyPaid) emit(existing.restaurantId, 'bill:requested', order);
+  res.json({ id: order.id, status: order.status, tableNo: order.tableNo, invoiceNo: order.invoiceNo, total: order.total,
+    amountPaid: order.amountPaid, balanceDue: order.balanceDue, billStatus: order.billStatus, paymentStatus: order.paymentStatus, duplicate: !!order.duplicate });
 }));
 
 app.get('/api/subscription', auth, roles('owner','superadmin'), tenant, wrap(async (req, res) => {
@@ -373,14 +401,17 @@ app.post('/api/orders', auth, roles('owner','waiter','superadmin'), tenant, acti
   const { tableNo='1', customerName='Guest', customerPhone='', items=[] } = req.body;
   const tbl=await store.tableByNo(req.restaurantId,tableNo); if((await store.tables(req.restaurantId)).length && (!tbl||!tbl.active)) return res.status(400).json({error:`Table ${tableNo} is not active`});
   if(!Array.isArray(items)||!items.length||items.length>50) throw new Error('Cart is empty or too large');
-  const order=await store.createOrder({restaurantId:req.restaurantId,tableNo:String(tableNo),customerName,customerPhone,invoiceNo:'SR'+Date.now().toString(36).toUpperCase()},items);
-  emit(req.restaurantId,'order:new',order); res.status(201).json(order);
+  const order=await store.createOrder({restaurantId:req.restaurantId,tableNo:String(tableNo),customerName,customerPhone,
+    idempotencyKey:cleanKey(req.body.requestId||req.body.idempotencyKey||req.headers['idempotency-key']),createdBy:req.user.email,
+    invoiceNo:'SR'+Date.now().toString(36).toUpperCase()+crypto.randomBytes(2).toString('hex').toUpperCase()},items);
+  if(!order.duplicate) emit(req.restaurantId,'order:new',order);
+  res.status(order.duplicate?200:201).json(order);
 }));
 const STATUSES = ['Pending', 'Accepted', 'Preparing', 'Ready', 'Completed', 'Cancelled'];
 app.patch('/api/orders/:id/status', auth, roles('owner','kitchen','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
   if (!STATUSES.includes(req.body.status)) throw new Error('Invalid status');
-  if (!await store.orderForRestaurant(req.params.id, req.restaurantId)) return res.status(404).json({ error: 'Order not found' });
-  const order = await store.updateOrder(req.params.id, { status: req.body.status });
+  const order = await store.updateOrderStatus(req.params.id, req.restaurantId, req.body.status, req.user.email);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
   emit(req.restaurantId, 'order:status', order);
   res.json(order);
 }));
@@ -388,25 +419,57 @@ app.get('/api/orders/:id/bill', auth, roles('owner','billing','superadmin'), ten
   const o = await store.orderForRestaurant(req.params.id, req.restaurantId);
   if (!o) return res.status(404).json({ error: 'Order not found' });
   const r = await store.restaurantById(req.restaurantId);
-  res.json({ invoiceNo: o.invoiceNo, restaurant: r.name, tableNo: o.tableNo, customerName: o.customerName, items: o.items, subtotal: o.subtotal, total: o.total, paymentStatus: o.paymentStatus, paymentMethod: o.paymentMethod, createdAt: o.createdAt });
+  res.json({ id: o.id, invoiceNo: o.invoiceNo, restaurant: r.name, tableNo: o.tableNo, customerName: o.customerName, items: o.items, subtotal: o.subtotal, total: o.total,
+    amountPaid: o.amountPaid, balanceDue: o.balanceDue, billStatus: o.billStatus, billRequestedAt: o.billRequestedAt, bill: o.bill,
+    payments: o.payments, paymentStatus: o.paymentStatus, paymentMethod: o.paymentMethod, createdAt: o.createdAt });
+}));
+app.post('/api/orders/:id/request-bill', auth, roles('owner','waiter','billing','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const order = await store.requestBill(req.params.id, req.restaurantId, req.user.email);
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  if (!order.duplicate && !order.alreadyPaid) emit(req.restaurantId, 'bill:requested', order);
+  res.json(order);
+}));
+// Partial / split payment (amount in paise). Idempotency-Key header or body
+// requestId makes retries safe; overpayment is rejected in the transaction.
+app.post('/api/orders/:id/payments', auth, roles('owner','billing','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
+  const method = ['cash','upi','card','online','bank'].includes(req.body.method) ? req.body.method : 'cash';
+  const out = await store.recordPayment(req.params.id, req.restaurantId, {
+    amount: req.body.amountPaise ?? req.body.amount, method,
+    transactionId: req.body.transactionId ? String(req.body.transactionId).slice(0, 128) : null,
+    idempotencyKey: cleanKey(req.body.requestId || req.body.idempotencyKey || req.headers['idempotency-key']),
+    recordedBy: req.user.email });
+  if (!out) return res.status(404).json({ error: 'Order not found' });
+  if (!out.duplicate && !out.alreadyPaid)
+    emit(req.restaurantId, out.order.paymentStatus === 'paid' ? 'payment:completed' : 'payment:partial', out.order);
+  res.status(out.duplicate || out.alreadyPaid ? 200 : 201)
+    .json({ paid: out.order.paymentStatus === 'paid', alreadyPaid: !!out.alreadyPaid, duplicate: !!out.duplicate, payment: out.payment, order: out.order });
 }));
 app.post('/api/orders/:id/pay', auth, roles('owner','billing','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
-  const method = req.body.method === 'online' ? 'online' : 'cash';
+  const method = req.body.method === 'online' ? 'online' : (['upi','card','bank'].includes(req.body.method) ? req.body.method : 'cash');
   const order = await store.orderForRestaurant(req.params.id, req.restaurantId);
   if (!order) return res.status(404).json({ error: 'Order not found' });
+  if (order.paymentStatus === 'paid' || order.balanceDue <= 0)
+    return res.json({ paid: true, alreadyPaid: true, order }); // double-pay guard
+  const amount = req.body.amountPaise ?? req.body.amount;
+  const amt = amount == null ? order.balanceDue : Math.round(Number(amount));
+  if (!(amt > 0) || amt > order.balanceDue) throw new Error('Amount must be within the balance due');
   if (method === 'online' && process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET) {
     const auth64 = Buffer.from(`${process.env.RAZORPAY_KEY_ID}:${process.env.RAZORPAY_KEY_SECRET}`).toString('base64');
-    const rp = await fetch('https://api.razorpay.com/v1/orders', { method: 'POST', headers: { Authorization: `Basic ${auth64}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ amount: order.total, currency: 'INR', receipt: order.invoiceNo }) });
+    const rp = await fetch('https://api.razorpay.com/v1/orders', { method: 'POST', headers: { Authorization: `Basic ${auth64}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ amount: amt, currency: 'INR', receipt: order.invoiceNo }) });
     const data = await rp.json();
     if (!rp.ok) throw new Error(data.error?.description || 'Razorpay error');
-    await store.setRazorpayOrderId(order.id, req.restaurantId, data.id);
-    return res.json({ razorpay: { keyId: process.env.RAZORPAY_KEY_ID, orderId: data.id, amount: order.total, currency: 'INR' }, order });
+    await store.setRazorpayOrderId(order.id, req.restaurantId, data.id, amt);
+    return res.json({ razorpay: { keyId: process.env.RAZORPAY_KEY_ID, orderId: data.id, amount: amt, currency: 'INR' }, order });
   }
   if (method === 'online' && process.env.NODE_ENV === 'production')
     return res.status(503).json({ error: 'Online payment is not configured for this restaurant. Please pay by cash.' });
-  const updated = await store.updateOrder(order.id, { paymentStatus: 'paid', paymentMethod: method });
-  emit(req.restaurantId, 'order:status', updated);
-  res.json({ paid: true, demo: method === 'online', order: updated });
+  const out = await store.recordPayment(order.id, req.restaurantId, { amount: amt, method,
+    transactionId: req.body.transactionId ? String(req.body.transactionId).slice(0, 128) : null,
+    idempotencyKey: cleanKey(req.body.requestId || req.body.idempotencyKey || req.headers['idempotency-key']),
+    recordedBy: req.user.email });
+  if (!out.duplicate && !out.alreadyPaid)
+    emit(req.restaurantId, out.order.paymentStatus === 'paid' ? 'payment:completed' : 'payment:partial', out.order);
+  res.json({ paid: out.order.paymentStatus === 'paid', alreadyPaid: !!out.alreadyPaid, duplicate: !!out.duplicate, demo: method === 'online', payment: out.payment, order: out.order });
 }));
 app.post('/api/orders/:id/razorpay-verify', auth, roles('owner','billing','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
   const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
@@ -415,15 +478,18 @@ app.post('/api/orders/:id/razorpay-verify', auth, roles('owner','billing','super
   // another hotel's (or another) order paid.
   const order = await store.orderForRestaurant(req.params.id, req.restaurantId);
   if (!order) return res.status(404).json({ error: 'Order not found' });
-  if (order.paymentStatus === 'paid') return res.json({ paid: true, order });
+  if (order.paymentStatus === 'paid') return res.json({ paid: true, alreadyPaid: true, order });
   if (!order.razorpayOrderId || order.razorpayOrderId !== razorpay_order_id)
     return res.status(400).json({ error: 'Payment does not match this order' });
   const expected = crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET).update(`${razorpay_order_id}|${razorpay_payment_id}`).digest('hex');
   const a = Buffer.from(expected), b = Buffer.from(String(razorpay_signature || ''));
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.status(400).json({ error: 'Invalid signature' });
-  const updated = await store.updateOrder(order.id, { paymentStatus: 'paid', paymentMethod: 'online' });
-  emit(req.restaurantId, 'order:status', updated);
-  res.json({ paid: true, order: updated });
+  const out = await store.recordPayment(order.id, req.restaurantId, {
+    amount: order.razorpayAmount || order.balanceDue, method: 'online',
+    transactionId: String(razorpay_payment_id), recordedBy: req.user.email });
+  if (!out.duplicate && !out.alreadyPaid)
+    emit(req.restaurantId, out.order.paymentStatus === 'paid' ? 'payment:completed' : 'payment:partial', out.order);
+  res.json({ paid: out.order.paymentStatus === 'paid', alreadyPaid: !!out.alreadyPaid, duplicate: !!out.duplicate, payment: out.payment, order: out.order });
 }));
 
 
@@ -431,13 +497,13 @@ app.post('/api/orders/:id/razorpay-verify', auth, roles('owner','billing','super
 app.post('/api/orders/:id/items', auth, roles('owner','waiter','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
   const items = req.body.items || [];
   if (!Array.isArray(items) || !items.length || items.length > 50) throw new Error('No items to add');
-  const order = await store.addOrderItems(req.params.id, req.restaurantId, items);
+  const order = await store.addOrderItems(req.params.id, req.restaurantId, items, req.user.email);
   if (!order) return res.status(404).json({ error: 'Order not found' });
   emit(req.restaurantId, 'order:status', order);
   res.json(order);
 }));
 app.delete('/api/orders/:id/items/:itemId', auth, roles('owner','waiter','billing','superadmin'), tenant, activeRestaurant, wrap(async (req, res) => {
-  const order = await store.deleteOrderItem(req.params.id, req.restaurantId, req.params.itemId);
+  const order = await store.deleteOrderItem(req.params.id, req.restaurantId, req.params.itemId, req.user.email);
   if (!order) return res.status(404).json({ error: 'Order not found' });
   emit(req.restaurantId, 'order:status', order.deleted ? { id: order.id, deleted: true } : order);
   res.json(order);
