@@ -68,11 +68,14 @@ CREATE INDEX IF NOT EXISTS idx_sub_pay_rest ON subscription_payments("restaurant
 CREATE TABLE IF NOT EXISTS order_status_history(id TEXT PRIMARY KEY,"restaurantId" TEXT,"orderId" TEXT,"fromStatus" TEXT,"toStatus" TEXT,event TEXT DEFAULT 'status',"changedBy" TEXT,"createdAt" TEXT);
 CREATE TABLE IF NOT EXISTS bills(id TEXT PRIMARY KEY,"restaurantId" TEXT,"orderId" TEXT UNIQUE,"invoiceNo" TEXT,total INTEGER DEFAULT 0,"amountPaid" INTEGER DEFAULT 0,status TEXT DEFAULT 'unpaid',"requestedAt" TEXT,"createdAt" TEXT,"updatedAt" TEXT);
 CREATE TABLE IF NOT EXISTS order_payments(id TEXT PRIMARY KEY,"restaurantId" TEXT,"orderId" TEXT,"billId" TEXT,amount INTEGER,method TEXT DEFAULT 'cash',status TEXT DEFAULT 'paid',"transactionId" TEXT,"idempotencyKey" TEXT,"recordedBy" TEXT,"createdAt" TEXT);
+CREATE TABLE IF NOT EXISTS backup_runs(id TEXT PRIMARY KEY,kind TEXT,"restaurantId" TEXT DEFAULT '',"toEmail" TEXT,"slotKey" TEXT,status TEXT DEFAULT 'queued',bytes INTEGER DEFAULT 0,counts TEXT DEFAULT '{}',error TEXT DEFAULT '',attempts INTEGER DEFAULT 0,"createdAt" TEXT,"updatedAt" TEXT,"sentAt" TEXT);
 `;
 for (const stmt of DDL.split(';').map(s => s.trim()).filter(Boolean)) await q(stmt);
 // migrations for older DBs (ignore "already exists")
 for (const m of [`ALTER TABLE orders ADD COLUMN "updatedAt" TEXT`, `ALTER TABLE orders ADD COLUMN "razorpayOrderId" TEXT`,
   `ALTER TABLE restaurants ADD COLUMN "planStartedAt" TEXT`, `ALTER TABLE restaurants ADD COLUMN "planExpiresAt" TEXT`,
+  // 15-day free trial (additive only — existing hotels/accounts/passwords untouched)
+  `ALTER TABLE restaurants ADD COLUMN "trialUsedAt" TEXT`,
   // concurrency (additive only — existing hotels/accounts/passwords untouched)
   `ALTER TABLE orders ADD COLUMN "idempotencyKey" TEXT`,
   `ALTER TABLE orders ADD COLUMN "billStatus" TEXT DEFAULT 'not_requested'`,
@@ -95,6 +98,10 @@ for (const ix of [
   `CREATE INDEX IF NOT EXISTS idx_bills_rest_status ON bills("restaurantId",status,"createdAt")`,
   `CREATE INDEX IF NOT EXISTS idx_payments_order ON order_payments("orderId","createdAt")`,
   `CREATE INDEX IF NOT EXISTS idx_payments_rest ON order_payments("restaurantId","createdAt")`,
+  // Weekly backup: one run per (kind, hotel, week-slot) — DB-enforced, so
+  // restarts / multiple instances can never email the same backup twice.
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_backup_runs_slot ON backup_runs(kind,"restaurantId","slotKey")`,
+  `CREATE INDEX IF NOT EXISTS idx_backup_runs_created ON backup_runs("createdAt")`,
 ]) { try { await q(ix); } catch (e) { console.error('index', e.message); } }
 await q(`UPDATE users SET role='waiter' WHERE role='staff'`);
 
@@ -161,12 +168,12 @@ export const store = {
   usingPostgres,
   restaurantBySlug: (slug) => one('SELECT * FROM restaurants WHERE slug=?', [slug]),
   restaurantById: (rid) => one('SELECT * FROM restaurants WHERE id=?', [rid]),
-  createRestaurant: async (d) => { const r = { id: id(), plan: 'free', subscriptionStatus: 'active', address: '', phone: '', planStartedAt: null, planExpiresAt: null, ...d, createdAt: now() };
-    await q('INSERT INTO restaurants(id,name,slug,address,phone,plan,"subscriptionStatus","planStartedAt","planExpiresAt","createdAt") VALUES (?,?,?,?,?,?,?,?,?,?)',
-      [r.id, r.name, r.slug, r.address, r.phone, r.plan, r.subscriptionStatus, r.planStartedAt, r.planExpiresAt, r.createdAt]); return r; },
+  createRestaurant: async (d) => { const r = { id: id(), plan: 'free', subscriptionStatus: 'active', address: '', phone: '', planStartedAt: null, planExpiresAt: null, trialUsedAt: null, ...d, createdAt: now() };
+    await q('INSERT INTO restaurants(id,name,slug,address,phone,plan,"subscriptionStatus","planStartedAt","planExpiresAt","trialUsedAt","createdAt") VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+      [r.id, r.name, r.slug, r.address, r.phone, r.plan, r.subscriptionStatus, r.planStartedAt, r.planExpiresAt, r.trialUsedAt ?? null, r.createdAt]); return r; },
   updateRestaurant: async (rid, d) => { const cur = await store.restaurantById(rid); if (!cur) return null;
     const r = { ...cur, ...Object.fromEntries(Object.entries(d).filter(([, v]) => v !== undefined)) };
-    await q('UPDATE restaurants SET name=?,address=?,phone=?,plan=?,"subscriptionStatus"=?,"planStartedAt"=?,"planExpiresAt"=? WHERE id=?', [r.name, r.address, r.phone, r.plan, r.subscriptionStatus, r.planStartedAt ?? null, r.planExpiresAt ?? null, rid]); return r; },
+    await q('UPDATE restaurants SET name=?,address=?,phone=?,plan=?,"subscriptionStatus"=?,"planStartedAt"=?,"planExpiresAt"=?,"trialUsedAt"=? WHERE id=?', [r.name, r.address, r.phone, r.plan, r.subscriptionStatus, r.planStartedAt ?? null, r.planExpiresAt ?? null, r.trialUsedAt ?? null, rid]); return r; },
   allRestaurants: async () => {
     const rows = await q(`SELECT r.*,
       (SELECT COUNT(*) FROM orders WHERE "restaurantId"=r.id) AS "orderCount",
@@ -411,15 +418,19 @@ export const store = {
   // stack on top of any remaining validity; Free has no expiry. Existing
   // hotels/accounts/passwords are never touched (additive columns/table only).
   applySubscription: async (rid, { plan, days = 0, amount = 0, method = 'manual', status = 'paid', razorpayOrderId = null, razorpayPaymentId = null, note = '', recordedBy = null }) => tx(async (c) => {
-    const r = await one('SELECT * FROM restaurants WHERE id=?', [rid], c);
+    const r = await one(`SELECT * FROM restaurants WHERE id=?${usingPostgres ? ' FOR UPDATE' : ''}`, [rid], c);
     if (!r) return null;
+    // 15-day free trial: once per hotel, ever (trialUsedAt). Checked inside
+    // the transaction (row-locked on Postgres) so simultaneous starts can't
+    // both win. Trial starts now and never stacks onto paid validity.
+    if (plan === 'trial' && r.trialUsedAt) throw new Error('15-day free trial already used for this hotel');
     const nowMs = Date.now();
     const curExp = r.planExpiresAt ? new Date(r.planExpiresAt).getTime() : 0;
-    const base = plan !== 'free' && curExp > nowMs ? curExp : nowMs;
+    const base = (plan === 'monthly' || plan === 'yearly') && curExp > nowMs ? curExp : nowMs;
     const periodStart = new Date(base).toISOString();
     const periodEnd = plan === 'free' ? null : new Date(base + days * 864e5).toISOString();
-    const startedAt = plan === 'free' ? null : (curExp > nowMs && r.planStartedAt ? r.planStartedAt : periodStart);
-    await q('UPDATE restaurants SET plan=?,"planStartedAt"=?,"planExpiresAt"=? WHERE id=?', [plan, startedAt, periodEnd, rid], c);
+    const startedAt = plan === 'free' ? null : (plan !== 'trial' && curExp > nowMs && r.planStartedAt ? r.planStartedAt : periodStart);
+    await q('UPDATE restaurants SET plan=?,"planStartedAt"=?,"planExpiresAt"=?,"trialUsedAt"=? WHERE id=?', [plan, startedAt, periodEnd, plan === 'trial' ? new Date(nowMs).toISOString() : (r.trialUsedAt ?? null), rid], c);
     const pay = { id: id(), restaurantId: rid, plan, amount, days, method, status, razorpayOrderId, razorpayPaymentId, note, recordedBy, periodStart, periodEnd, createdAt: now(), paidAt: status === 'paid' ? now() : null };
     await q('INSERT INTO subscription_payments(id,"restaurantId",plan,amount,days,method,status,"razorpayOrderId","razorpayPaymentId",note,"recordedBy","periodStart","periodEnd","createdAt","paidAt") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
       [pay.id, rid, plan, amount, days, method, status, razorpayOrderId, razorpayPaymentId, note, recordedBy, periodStart, periodEnd, pay.createdAt, pay.paidAt], c);
@@ -476,6 +487,43 @@ export const store = {
     await q('INSERT INTO email_outbox(id,"toEmail",subject,body,status,"createdAt") VALUES (?,?,?,?,?,?)', [e.id, toEmail, subject, body, 'queued', e.createdAt]); return e; },
   markEmail: (eid, status, error = '') => q('UPDATE email_outbox SET status=?,error=?,"sentAt"=? WHERE id=?', [status, error, status === 'sent' ? now() : null, eid]),
   emailOutbox: () => q('SELECT * FROM email_outbox ORDER BY "createdAt" DESC LIMIT 50'),
+  // ---- Weekly backup email runs (additive table; hotels/passwords untouched)
+  superadminUser: () => one("SELECT id,email,name,role FROM users WHERE role='superadmin' ORDER BY \"createdAt\" LIMIT 1"),
+  // Every hotel owner (own-hotel backup recipient). A hotel with two owner
+  // accounts gets the same own-hotel backup to both; staff never receive it.
+  hotelOwners: () => q(`SELECT u.id AS "ownerId",u.email,u.name AS "ownerName",
+      r.id AS "restaurantId",r.name AS "restaurantName",r.slug
+    FROM users u JOIN restaurants r ON r.id=u."restaurantId"
+    WHERE u.role='owner' ORDER BY r."createdAt",u."createdAt"`),
+  // Claim a backup slot before sending. Returns claimed=false when this
+  // (kind, hotel, week) was already sent/queued — duplicates impossible.
+  // A failed run may be retried after retryAfterMs (max 10 attempts).
+  claimBackupRun: async ({ kind, restaurantId = '', toEmail, slotKey, retryAfterMs = 6 * 3600e3 }) => tx(async (c) => {
+    const existing = await one('SELECT * FROM backup_runs WHERE kind=? AND "restaurantId"=? AND "slotKey"=?' + LOCK,
+      [kind, restaurantId || '', slotKey], c);
+    if (!existing) {
+      const run = { id: id(), kind, restaurantId: restaurantId || '', toEmail, slotKey, status: 'queued', attempts: 1, createdAt: now(), updatedAt: now() };
+      await q('INSERT INTO backup_runs(id,kind,"restaurantId","toEmail","slotKey",status,attempts,"createdAt","updatedAt") VALUES (?,?,?,?,?,?,1,?,?)',
+        [run.id, kind, run.restaurantId, toEmail, slotKey, 'queued', run.createdAt, run.updatedAt], c);
+      return { run, claimed: true };
+    }
+    const staleQueued = existing.status === 'queued' &&
+      Date.now() - new Date(existing.updatedAt || existing.createdAt).getTime() > 3600e3; // crashed mid-send
+    const retryable = (existing.status === 'failed' &&
+      Date.now() - new Date(existing.updatedAt || existing.createdAt).getTime() >= retryAfterMs) || staleQueued;
+    if (retryable && Number(existing.attempts) < 10) {
+      await q('UPDATE backup_runs SET status=?,attempts=attempts+1,"toEmail"=?,"updatedAt"=? WHERE id=?',
+        ['queued', toEmail, now(), existing.id], c);
+      return { run: { ...existing, status: 'queued', attempts: Number(existing.attempts) + 1, toEmail }, claimed: true };
+    }
+    return { run: existing, claimed: false };
+  }),
+  finishBackupRun: (runId, { status, bytes = 0, counts = {}, error = '' }) =>
+    q('UPDATE backup_runs SET status=?,bytes=?,counts=?,error=?,"updatedAt"=?,"sentAt"=? WHERE id=?',
+      [status, Math.round(bytes) || 0, JSON.stringify(counts), String(error || '').slice(0, 500), now(),
+       status === 'sent' ? now() : null, runId]),
+  backupRuns: async (limit = 50) => (await q('SELECT * FROM backup_runs ORDER BY "createdAt" DESC LIMIT ?', [limit]))
+    .map((r) => { num(r, 'bytes', 'attempts'); try { r.counts = JSON.parse(r.counts || '{}'); } catch { r.counts = {}; } return r; }),
   // Full JSON backup/export (superadmin all, owner own hotel only).
   exportData: async (rid = null) => {
     const where = rid ? ' WHERE "restaurantId"=?' : ''; const p = rid ? [rid] : [];
