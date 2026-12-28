@@ -7,6 +7,7 @@ QR digital menu, customer ordering, live kitchen display, simple billing (no ext
 - Backend: Node.js + Express + Socket.IO (real-time order updates)
 - Database: Prisma schema for PostgreSQL (`backend/prisma/schema.postgresql.prisma`); production runs on PostgreSQL (`DATABASE_URL`, Render Postgres in `render.yaml`); local dev falls back to a durable SQLite file (WAL + synchronous=FULL) with identical models — see Database below
 - Payments: Razorpay (env keys) with cash + online payment
+- **Subscription plans**: Free ₹0 (no expiry), Monthly ₹999/30 days, Yearly ₹7,500/365 days. Paid days stack on remaining validity; after expiry the hotel is blocked (public QR menu/orders + staff APIs) until renewed — the owner can still login and open the **Plan** page to pay. Super Admin can assign/extend any plan and record manual payments (cash/UPI/bank); every payment is recorded in `subscription_payments` and shown in owner Plan page + Super Admin hotel details + backups.
 - Languages: full English / full Devanagari Hindi / full Devanagari Marathi toggle (no Roman Hindi/Marathi), ₹ INR, responsive mobile/tablet/desktop
 
 ## Roles
@@ -66,6 +67,10 @@ Free tier notes: the web service sleeps when idle (first request ~50s). Render *
 ## Razorpay
 Set `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` in backend `.env` / host env.
 With keys: real Razorpay order + checkout + signature verification.
+
+Two separate Razorpay setups:
+- `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` — customer bill payments (per deployment).
+- `PLATFORM_RAZORPAY_KEY_ID` / `PLATFORM_RAZORPAY_KEY_SECRET` — **Akash's own Razorpay account**: hotels pay SmartRestro subscription fees (₹999/month, ₹7,500/year) from the owner Plan page. Checkout creates a pending `subscription_payments` row bound to that hotel; signature verification extends `planExpiresAt` by the plan's days. Without these keys the Plan page shows online payment as not set up and Super Admin records manual payments instead. Never commit real keys.
 Without keys: online payment is marked paid in demo mode, cash always works.
 
 ## API (main)
@@ -75,7 +80,8 @@ Without keys: online payment is marked paid in demo mode, cash always works.
 `POST /api/orders/:id/pay`, `POST /api/orders` (waiter/owner take order), `GET /api/analytics`,
 `GET/POST/PUT/DELETE /api/tables` (table QRs), `GET /api/restaurant/qr?table=N`,
 `GET/PATCH /api/admin/restaurants`, `GET /api/admin/restaurants/:id`,
-`POST /api/admin/restaurants/:id/reset-owner-password`, `GET /api/admin/stats`
+`POST /api/admin/restaurants/:id/reset-owner-password`, `GET /api/admin/stats`,
+`GET /api/subscription` (owner plan/expiry/payments), `POST /api/subscription/checkout` + `POST /api/subscription/razorpay-verify` (owner renews via platform Razorpay), `POST/GET /api/admin/restaurants/:id/subscription` (superadmin assign/extend + manual payment record)
 Auth: JWT Bearer. Tenant isolation: non-superadmin users only access their own restaurant.
 
 ## Security notes
