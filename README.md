@@ -7,7 +7,7 @@ QR digital menu, customer ordering, live kitchen display, simple billing (no ext
 - Backend: Node.js + Express + Socket.IO (real-time order updates)
 - Database: Prisma schema for PostgreSQL (`backend/prisma/schema.postgresql.prisma`); production runs on PostgreSQL (`DATABASE_URL`, Render Postgres in `render.yaml`); local dev falls back to a durable SQLite file (WAL + synchronous=FULL) with identical models — see Database below
 - Payments: Razorpay (env keys) with cash + online payment
-- **Subscription plans**: Free ₹0 (no expiry), Monthly ₹999/30 days, Yearly ₹7,500/365 days. Paid days stack on remaining validity; after expiry the hotel is blocked (public QR menu/orders + staff APIs) until renewed — the owner can still login and open the **Plan** page to pay. Super Admin can assign/extend any plan and record manual payments (cash/UPI/bank); every payment is recorded in `subscription_payments` and shown in owner Plan page + Super Admin hotel details + backups.
+- **Subscription plans**: **15-day free trial** ₹0 (once per hotel, tracked by additive `restaurants.trialUsedAt`; new hotels start on it by default, and the owner can start it once from the **Plan** page), Free ₹0 (no expiry, Super Admin only), Monthly ₹999/30 days, Yearly ₹7,500/365 days. Paid days stack on remaining validity (trial never stacks and cannot be repeated); after trial/paid expiry the hotel is blocked (public QR menu/orders + staff APIs) until renewed — the owner can still login and open the **Plan** page to pay. Super Admin can assign/extend any plan and record manual payments (cash/UPI/bank); every plan start/payment is recorded in `subscription_payments` and shown in owner Plan page + Super Admin hotel details + backups.
 - Languages: full English / full Devanagari Hindi / full Devanagari Marathi toggle (no Roman Hindi/Marathi), ₹ INR, responsive mobile/tablet/desktop
 
 ## Roles
@@ -49,7 +49,7 @@ npm run build   # frontend production build + backend syntax check
 
 ## Deploy (Render free)
 `render.yaml` included: one free web service, backend serves built frontend.
-Free tier notes: the web service sleeps when idle (first request ~50s). Render **free PostgreSQL expires after 30 days** — upgrade the database plan or export backups before then so hotel financial data is never lost. Use the in-app **Download Backup** (owner = own hotel, superadmin = everything) regularly.
+Free tier notes: the web service sleeps when idle (first request ~50s). Render **free PostgreSQL expires after 30 days** — upgrade the database plan or export backups before then so hotel financial data is never lost. The **weekly backup email** (Monday 03:00 IST, owner = own hotel only, superadmin = everything) plus in-app **Download Backup** protect the data; still upgrade/migrate the database before the free expiry.
 
 ## Database — strong persistence, no data loss
 - **Production: PostgreSQL** when `DATABASE_URL` is set (`render.yaml` provisions a free
@@ -78,6 +78,21 @@ Free tier notes: the web service sleeps when idle (first request ~50s). Render *
   so one hotel can never see or modify another hotel's orders/menu/staff.
 - **Backup/export:** `GET /api/backup` (owner, own hotel) and `GET /api/admin/backup`
   (superadmin, all hotels) download full JSON (password hashes excluded).
+- **Weekly backup email:** every **Monday 03:00 IST** (`BACKUP_WEEKDAY` 0=Sun..6=Sat,
+  `BACKUP_TIME_IST`) each **hotel owner receives a gzipped JSON backup of only their
+  own hotel** by email (Brevo SMTP, attachment `smartrestro-backup-<hotel>-<date>.json.gz`),
+  and the **Super Admin receives the full all-hotels backup**
+  (`BACKUP_TO_SUPERADMIN=false` to skip; `BACKUP_EMAIL_ENABLED=false` disables the
+  scheduler). The check runs on startup + hourly, so a sleeping free-tier server
+  catches up on its next wake; a DB unique slot in the additive `backup_runs` table
+  (kind + hotel + week) makes duplicate emails impossible across restarts, and
+  failed sends retry after 6 hours (max 10 attempts). If SMTP is not configured the
+  run is recorded as failed/queued and visible in the admin outbox — no data is
+  attached or stored in the outbox. Attachments over 15 MB are not emailed; the
+  email then tells the owner to use Download Backup. Manual send: sidebar
+  **📧 Email Backup Now** (owner = own hotel to own email, superadmin = full),
+  `POST /api/backup/email-now`, `POST /api/admin/backup/email-now` (all owners +
+  superadmin now), status/history `GET /api/admin/backup/runs`.
 - Prisma schemas: `backend/prisma/schema.prisma` (SQLite) and
   `backend/prisma/schema.postgresql.prisma` (PostgreSQL) mirror the runtime models.
 
